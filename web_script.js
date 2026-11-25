@@ -1733,13 +1733,20 @@
                 return '';
             };
 
-            // 获取职位信息
-            const getJobInfo = () => {
+            // 获取职位信息。Boss 详情页是异步渲染的，脚本注入时可能只有空壳 DOM；
+            // 直接 querySelector 会抛异常，导致详情页永远不会回传，搜索页只能等到超时。
+            const getJobInfo = async () => {
+                const nameBox = await tools.endlessFind(SELECTORS.ZHIPIN.DETAIL.NAMEBOX).catch(() => null);
+                const titleEl = nameBox?.querySelector(SELECTORS.ZHIPIN.DETAIL.JOBNAME);
+                const salaryEl = nameBox?.querySelector(SELECTORS.ZHIPIN.DETAIL.SALARY);
+                // 不要再串行等待第二个 10 秒：搜索页回执超时也是 20 秒，
+                // 两个等待叠加会让详情页刚准备好就错过回传窗口。职位主体出现后，
+                // 详情文本可以先取当前内容，后续评分仍有卡片摘要兜底。
+                const detailEl = document.querySelector(SELECTORS.ZHIPIN.DETAIL.DETAIL);
                 const chatBtn = document.querySelector(SELECTORS.ZHIPIN.DETAIL.STARTCHAT);
-                const nameBox = document.querySelector(SELECTORS.ZHIPIN.DETAIL.NAMEBOX);
-                const title = nameBox.querySelector(SELECTORS.ZHIPIN.DETAIL.JOBNAME).innerText;
-                const salary = nameBox.querySelector(SELECTORS.ZHIPIN.DETAIL.SALARY).innerText;
-                const detail = document.querySelector(SELECTORS.ZHIPIN.DETAIL.DETAIL).innerText;
+                const title = titleEl?.innerText?.trim() || '';
+                const salary = salaryEl?.innerText?.trim() || '';
+                const detail = detailEl?.innerText?.trim() || '';
                 const recruiter = document.querySelector('.job-boss-info');
                 const recruiterCompany = extractRecruiterCompany(recruiter);
                 const recruiterText = recruiter?.innerText || '';
@@ -1755,7 +1762,10 @@
                 let skip = false;
                 let skipReason = '';
 
-                if (!chatBtn) {
+                if (!title) {
+                    skip = true;
+                    skipReason = '详情页职位名称未加载';
+                } else if (!chatBtn) {
                     skip = true;
                     skipReason = '未找到立即沟通按钮';
                 } else if (actionText.indexOf('立即沟通') === -1) {
@@ -1782,17 +1792,18 @@
                     talked: chatBtn && chatBtn.dataset.isfriend === 'true',
                 };
             };
-            const jobInfo = getJobInfo();
 
             // 来自搜索页
-            const fromSearchPage = () => {
+            const fromSearchPage = async () => {
                 // 把职位信息发送给搜索页
+                const jobInfo = await getJobInfo();
                 this.broadcast.send(this.targets.search, this.bcTypes.GET_JOB_INFO, jobInfo);
             };
 
             // 来自聊天页
-            const fromChatPage = () => {
+            const fromChatPage = async () => {
                 // 把职位信息发送给聊天页
+                const jobInfo = await getJobInfo();
                 this.broadcast.send(
                     this.targets.chat,
                     this.bcTypes.GET_JOB_INFO,
@@ -1803,7 +1814,7 @@
             };
 
             // 主函数
-            const main = () => {
+            const main = async () => {
                 // 判断来源
                 const now = new Date().getTime();
                 // Boss 详情页偶尔需要数秒才能完成加载。来源识别不能只使用
@@ -1813,9 +1824,9 @@
                 const isFromChat = now - tools.getTimestamp(this.targets.chat) < detailSourceTimeout;
 
                 if (isFromSearch) {
-                    fromSearchPage();
+                    await fromSearchPage();
                 } else if (isFromChat) {
-                    fromChatPage();
+                    await fromChatPage();
                 }
             };
             main();

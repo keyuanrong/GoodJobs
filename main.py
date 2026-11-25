@@ -274,6 +274,7 @@ REPORT_ACTION_RESULTS = {
     'zhaopin_contact_not_sent': '未发送',
     'zhaopin_duplicate_attempt_blocked': '重复沟通已拦截',
     'greet_duplicate_blocked': '重复跳过',
+    'job51_insufficient_detail': '信息不足（未评分）',
     'platform_test_planned': '测试模式已拦截',
     'platform_live_planned': '等待人工确认',
     'platform_test_failed': '测试链路失败',
@@ -335,7 +336,7 @@ def build_job_report_rows() -> list[dict]:
     actions_by_job = {}
     for action in actions:
         result = REPORT_ACTION_RESULTS.get(action.get('action'))
-        if not result:
+        if not result or action.get('action') == 'job51_insufficient_detail':
             continue
         decision_id = action.get('decisionId')
         if decision_id:
@@ -402,7 +403,7 @@ def build_job_report_rows() -> list[dict]:
     for action in actions:
         if action.get('action') not in {
             'job_already_talked', 'job_skip', 'job_company_blocked', 'job_company_unknown',
-            'platform_test_failed',
+            'platform_test_failed', 'job51_insufficient_detail',
         }:
             continue
         rows.append({
@@ -606,7 +607,8 @@ def _effective_client_config() -> dict:
 def _split_terms(value: Any) -> list[str]:
     if isinstance(value, list):
         return [str(item).strip() for item in value if str(item).strip()]
-    return [item.strip() for item in re.split(r'[,，\n]+', str(value or '')) if item.strip()]
+    # 支持英文逗号、中文逗号、中文顿号和换行；公司黑名单常按“公司A、公司B”填写。
+    return [item.strip() for item in re.split(r'[,，、\n]+', str(value or '')) if item.strip()]
 
 
 def _int_or_default(value: Any, default: int) -> int:

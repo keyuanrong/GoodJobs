@@ -53,7 +53,9 @@ Agent 生成 ────┘                                                    
 - `platforms.py`：平台能力和接入状态注册表
 - `core.py`：现有规则评分逻辑
 - `config.py`：旧配置兼容与底层评分参数
-- `web_script.js`：Boss 直聘 Tampermonkey 执行器
+- `web_script.js`：Boss 直聘平台适配器源代码
+- `multi_platform_test.user.js`：智联招聘/前程无忧平台适配器源代码
+- `unified_platform.user.js`：三平台统一 Tampermonkey 入口（按域名加载对应适配器）
 - `static/`：产品控制台页面
 - `user_config.example.json`：旧配置和底层运行参数模板
 - `docs/ARCHITECTURE.md`：平台适配接口与扩展约定
@@ -117,11 +119,11 @@ Agent 模式：
 
 ### 5. 安装 Boss 浏览器脚本
 
-把 `web_script.js` 的内容粘贴到 Tampermonkey，新建并保存脚本。保持本地后端运行，然后登录并打开 Boss 直聘岗位页。
+推荐只安装 `unified_platform.user.js` 到 Tampermonkey。这个文件已经内置三个平台适配器，不需要再下载其他脚本；保持本地后端运行，然后登录并打开 Boss 直聘、智联招聘或前程无忧页面，统一入口会按当前域名启动对应逻辑。旧的 `web_script.js` 和 `multi_platform_test.user.js` 可保留作回滚，但不要与统一入口同时启用，避免同一页面出现两个控制面板或重复点击。修改两个源适配器后，重新运行 `python build_unified_userscript.py` 生成统一脚本。
 
 ### 6. 测试智联和前程无忧完整链路
 
-把 `multi_platform_test.user.js` 作为一个独立脚本安装到 Tampermonkey。智联和前程无忧现在使用与 Boss 相同的左下角控制面板和操作方式，包含“清空、开始/暂停/继续、收起/展开”，并读取同一份多关键词策略与每词查看额度。它会测试登录识别、搜索、列表滚动、岗位详情、公司和 JD 提取、去重、规则/Agent 评分、简历与联系动作计划和运行日志。
+统一入口在智联和前程无忧页面会自动加载 `multi_platform_test.user.js` 适配器。两个平台使用与 Boss 相同的左下角控制面板和操作方式，包含“清空、开始/暂停/继续、收起/展开”，并读取同一份多关键词策略与每词查看额度。它会测试登录识别、搜索、列表滚动、岗位详情、公司和 JD 提取、去重、规则/Agent 评分、简历与联系动作计划和运行日志。
 
 测试两个平台时，把投递方式设为“筛选不发送”；系统会完成读取、评分和记录，但不会执行沟通、申请、简历发送或自动回复。
 

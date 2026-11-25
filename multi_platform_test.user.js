@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         goodJobs · 智联招聘/前程无忧
 // @namespace    https://github.com/keyuanrong/resume-agent
-// @version      2026-10-05.3
+// @version      2026-11-25.1
 // @description  与 Boss 相同的控制面板；支持筛选不发送和智联达到阈值后投递在线简历并建立沟通
 // @match        https://www.zhaopin.com/*
 // @match        https://sou.zhaopin.com/*
@@ -48,14 +48,29 @@
             await new Promise(resolve => setTimeout(resolve, Math.min(100, deadline - Date.now())));
         }
     }
+    const normalizeIdentity = value => String(value || '').normalize('NFKC').toLowerCase().replace(/[\s（）()【】\[\]·•…⋯，,。.!！?？/\\_-]/g, '');
+    function match51Job(card, jobs) {
+        if (/^\d+$/.test(card.externalId)) {
+            return jobs.find(item => item.externalId === card.externalId);
+        }
+        const title = normalizeIdentity(card.title);
+        const company = normalizeIdentity(card.company);
+        if (!title || !company) return;
+        const matches = jobs.filter(item => normalizeIdentity(item.title) === title
+            && [item.company, item.shortCompany].some(name => normalizeIdentity(name) === company));
+        if (matches.length === 1) return matches[0];
+    }
+    function hasFull51JobDetail(job) {
+        return ['search_api', 'detail_page'].includes(job.detailSource) && (job.detail || '').trim().length >= 40;
+    }
     if (typeof module !== 'undefined' && module.exports) {
-        module.exports = {keywordRemaining, recordKeywordView, waitForPlatformGreeting};
+        module.exports = {keywordRemaining, recordKeywordView, waitForPlatformGreeting, match51Job, hasFull51JobDetail};
         return;
     }
     if (window.top !== window.self) return;
 
     const SERVER = 'http://127.0.0.1:8000';
-    const SCRIPT_VERSION = '2026-10-05.3';
+    const SCRIPT_VERSION = '2026-11-25.1';
     const DETAIL_REQUEST_KEY = 'resumeAgent:platformTest:detailRequest';
     const DETAIL_RESPONSE_KEY = 'resumeAgent:platformTest:detailResponse';
     const APPLICATION_REQUEST_KEY = 'resumeAgent:platformTest:applicationRequest';
@@ -246,7 +261,7 @@
         }
         return '';
     };
-    const normalizeIdentity = value => clean(value).toLowerCase().replace(/[\s（）()【】\[\]·•…⋯，,。.!！?？/\\_-]/g, '');
+
     const liveAttemptKey = job => `${normalizeIdentity(job?.company)}|${normalizeIdentity(job?.title)}`;
     const recentLiveAttempts = attempts => (Array.isArray(attempts) ? attempts : []).filter(item => {
         const clickedAt = Date.parse(item?.clickedAt || '');
@@ -431,7 +446,12 @@
     const findTextButton = text => Array.from(document.querySelectorAll('button,a')).find(element => visible(element) && clean(element.innerText) === text);
     const readState = async () => {
         const state = await gmGet(RUN_STATE_KEY, {});
-        return state?.platform === platform ? state : {};
+        if (state?.platform !== platform) return {};
+        // 开关单独保存，评分请求返回后的进度写入不能覆盖用户刚点的暂停。
+        const control = await gmGet(RUN_STATE_KEY + ':pause:' + platform);
+        return control && control.startedAt === state.startedAt
+            ? {...state, paused: control.paused}
+            : state;
     };
     const saveState = state => gmSet(RUN_STATE_KEY, {...state, platform, updatedAt: Date.now()});
     const claimState = async state => {
@@ -479,6 +499,7 @@
             next = {...next, pendingNavigation: true, navigationTarget: target.toString()};
             await saveState(next);
             await addLog('正在打开下一搜索结果页，页面加载后将自动继续');
+            await waitIfPaused();
             location.assign(target.toString());
             // 当前文档仍可能短暂保留旧页面 DOM，必须立刻交给新页面实例接管，
             // 不能继续把首页推荐或上一关键词卡片当作新搜索结果。
@@ -515,15 +536,24 @@
             return false;
         }
     };
-    const build51JobSearchApiUrl = (keyword, limit) => {
+    const build51JobSearchApiUrl = (keyword, limit, pageNumber) => {
         const resourceEntries = Array.from(performance.getEntriesByType?.('resource') || []).reverse();
         const observed = resourceEntries.find(entry => {
-            try { return new URL(entry.name).pathname === '/api/job/search-pc'; }
+            try {
+                const url = new URL(entry.name);
+                return url.origin === 'https://we.51job.com' && url.pathname === '/api/job/search-pc'
+                    && normalizeIdentity(url.searchParams.get('keyword')) === normalizeIdentity(keyword)
+                    && Number(url.searchParams.get('pageNum') || 1) === pageNumber;
+            }
             catch (error) { return false; }
         });
         const url = observed
             ? new URL(observed.name)
             : new URL('https://we.51job.com/api/job/search-pc');
+        if (observed) {
+            url.searchParams.set('timestamp', String(Date.now()));
+            return url.toString();
+        }
         const pageUrl = new URL(location.href);
         const filterNames = [
             'jobArea', 'jobArea2', 'landmark', 'metro', 'salary', 'workYear',
@@ -537,17 +567,17 @@
         url.searchParams.set('api_key', '51job');
         url.searchParams.set('timestamp', String(Date.now()));
         url.searchParams.set('keyword', keyword);
-        url.searchParams.set('searchType', '2');
-        url.searchParams.set('pageNum', '1');
-        url.searchParams.set('pageSize', String(Math.max(1, Math.min(Number(limit) || 20, 50))));
+        url.searchParams.set('searchType', pageUrl.searchParams.get('searchType') || '2');
+        url.searchParams.set('pageNum', String(pageNumber));
+        url.searchParams.set('pageSize', String(Math.max(1, Math.min(Math.max(Number(limit) || 20, 20), 50))));
         url.searchParams.set('source', '1');
         url.searchParams.set('scene', '7');
         return url.toString();
     };
-    const fetch51JobSearchApi = async (keyword, limit) => {
+    const fetch51JobSearchApi = async (keyword, limit, pageNumber) => {
         if (platform !== 'job51') return [];
         const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
-        const apiUrl = build51JobSearchApiUrl(keyword, limit);
+        const apiUrl = build51JobSearchApiUrl(keyword, limit, pageNumber);
         const response = await pageWindow.fetch(apiUrl, {
             method: 'GET',
             credentials: 'include',
@@ -563,7 +593,7 @@
             throw new Error(`搜索接口返回失败：${clean(data?.message) || 'unknown'}`);
         }
         const items = Array.isArray(data?.resultbody?.job?.items) ? data.resultbody.job.items : [];
-        return items.slice(0, limit).map((item, index) => {
+        return items.map((item, index) => {
             const externalId = String(item?.jobId || `job51-api-${index}`);
             const detail = htmlToText(item?.jobDescribe);
             const suppliedUrl = canonicalJobUrl(
@@ -580,6 +610,7 @@
                 url: usableJobUrl,
                 title: clean(item?.jobName),
                 company: normalizeCompany(item?.fullCompanyName || item?.companyName),
+                shortCompany: normalizeCompany(item?.companyName),
                 salary: validSalaryText(item?.provideSalaryString),
                 detail,
                 detailSource: detail.length >= 40 ? 'search_api' : 'search_api_summary',
@@ -762,6 +793,7 @@
         const beforeUrl = location.href;
         const beforeCards = signature();
         await saveState({...state, pageAdvanceCount: Number(state.pageAdvanceCount || 0) + 1});
+        await waitIfPaused();
         button.click();
         for (let attempt = 0; attempt < 12; attempt += 1) {
             await sleep(300);
@@ -805,10 +837,8 @@
             if (!textIdentity.includes(titleIdentity)) continue;
             matches.push({url, textIdentity});
         }
-        if (matches.length === 1) return matches[0].url;
         if (companyIdentity.length >= 4) {
-            const companyToken = companyIdentity.slice(0, Math.min(10, companyIdentity.length));
-            const companyMatches = matches.filter(item => item.textIdentity.includes(companyToken));
+            const companyMatches = matches.filter(item => item.textIdentity.includes(companyIdentity));
             if (companyMatches.length === 1) return companyMatches[0].url;
         }
         return '';
@@ -826,9 +856,20 @@
             .find(is51JobCampusUrl) || '';
         // 主列表本身无链接时，允许和页面已有标准岗位链接按“岗位名 + 公司”精确对应。
         // 不直接把右侧推荐区当列表，避免重新引入重复卡片和 APP 下载等公共内容。
-        const url = capturedUrl || findMatching51JobDetailUrl(title, company);
+        let url = capturedUrl;
         let externalId = `${platform}-${index}`;
         try { externalId = new URL(url).pathname.split('/').filter(Boolean).pop() || externalId; } catch (error) {}
+        if (platform === 'job51') {
+            const node = card.matches('[data-jobid],[data-job-id]') ? card : card.querySelector('[data-jobid],[data-job-id]');
+            const id = node?.getAttribute('data-jobid') || node?.getAttribute('data-job-id');
+            if (!url && !id && !externalCampusUrl) url = findMatching51JobDetailUrl(title, company);
+            const linkId = is51JobDetailUrl(capturedUrl)?.match(/\/(\d+)\.html$/)?.[1];
+            if (/^\d+$/.test(id || '')) {
+                externalId = id;
+                if (linkId && linkId !== id) url = '';
+            }
+            else if (linkId) externalId = linkId;
+        }
         return {
             platform, externalId, url, title, company, salary,
             detail: clean(card.innerText || card.textContent),
@@ -1123,6 +1164,7 @@
         await logAction({action: 'zhaopin_contact_clicking', decisionId: decision.decisionId, company: job.company, title: job.title, actionLabel});
         // “立即沟通”可能点击当下就发起沟通。点击前先记录，即使页面回执无法识别也不会重复点击。
         await rememberLiveAttempt(job, decision, actionLabel);
+        await waitIfPaused();
         const beforeUrl = location.href;
         actionButton.click();
         let outcome = await waitForContactOutcome(actionButton, actionLabel);
@@ -1361,6 +1403,7 @@
             company: job.company, title: job.title, externalId: job.externalId, actionLabel,
         });
         await rememberLiveAttempt(job, decision, actionLabel);
+        await waitIfPaused();
         if (!button) {
             await addLog(`当前列表没有对应卡片，改从岗位详情页执行投递：[${job.company}] ${job.title}`);
             return execute51JobApplicationInDetailTab(job);
@@ -1536,7 +1579,7 @@
         let apiJobs = [];
         if (platform === 'job51') {
             try {
-                apiJobs = await fetch51JobSearchApi(state.currentKeyword, maxJobs);
+                apiJobs = await fetch51JobSearchApi(state.currentKeyword, maxJobs, Number(state.pageAdvanceCount || 0) + 1);
                 if (apiJobs.length) {
                     await addLog(`前程无忧搜索接口已返回 ${apiJobs.length} 个岗位，用于补充页面卡片的岗位 ID 和完整 JD`);
                     await logAction({
@@ -1589,18 +1632,7 @@
             const card = source.card;
             let cardJob = source.cardJob || await extractCard(card, source.index);
             if (platform === 'job51' && card && apiJobs.length) {
-                const titleIdentity = normalizeIdentity(cardJob.title);
-                const companyIdentity = normalizeIdentity(cardJob.company);
-                const apiMatch = apiJobs.find(item => {
-                    const apiTitle = normalizeIdentity(item.title);
-                    const apiCompany = normalizeIdentity(item.company);
-                    const titleMatched = titleIdentity && apiTitle && titleIdentity === apiTitle;
-                    const companyMatched = !companyIdentity || !apiCompany
-                        || companyIdentity === apiCompany
-                        || companyIdentity.includes(apiCompany)
-                        || apiCompany.includes(companyIdentity);
-                    return titleMatched && companyMatched;
-                });
+                const apiMatch = match51Job(cardJob, apiJobs);
                 if (apiMatch) {
                     cardJob = {
                         ...cardJob,
@@ -1614,7 +1646,8 @@
                     };
                 }
             }
-            const key = cardJob.url || `${cardJob.title}|${cardJob.company}`;
+            const key = platform === 'job51' && /^\d+$/.test(cardJob.externalId)
+                ? cardJob.externalId : cardJob.url || `${cardJob.title}|${cardJob.company}`;
             if (!cardJob.title || seen.has(key)) continue;
             seen.add(key);
             await addLog(`| 当前搜索词: ${maxJobs - keywordRemaining(current, maxJobs) + 1}/${maxJobs} | 正在获取职位详情 |`);
@@ -1627,24 +1660,25 @@
                         ? '已从搜索接口读取岗位 ID，正在补充完整 JD'
                         : cardJob.url
                             ? '已捕获前程无忧真实岗位地址，正在读取完整 JD'
-                            : '未捕获到真实岗位地址，本岗位暂用卡片摘要评分');
+                            : '未找到与当前卡片对应的接口详情或详情地址');
             }
             const job = cardJob.detailSource === 'search_api'
                 ? cardJob
                 : await fetchDetail(cardJob, card);
             if (platform === 'job51' && cardJob.url && !['detail_page', 'search_api'].includes(job.detailSource)) {
-                await addLog(`岗位 [${cardJob.title}] 详情补充未完成，本次使用现有摘要评分`);
+                await addLog(`岗位 [${cardJob.title}] 详情补充未完成`);
             }
             await addLog(job.company ? `已识别公司：[${job.company}]` : `岗位 [${job.title}] 未识别到公司名称`);
-            if (job.detailSource === 'job_card_inline_timeout') {
-                await addLog(`岗位 [${job.title}] 右侧详情加载超时，本次只记录失败，不使用卡片摘要评分`);
+            const insufficient = platform === 'job51' && !hasFull51JobDetail(job);
+            if (insufficient || job.detailSource === 'job_card_inline_timeout') {
+                await addLog(insufficient ? `岗位 [${job.title}] 信息不足，未评分、未投递` : `岗位 [${job.title}] 右侧详情加载超时，本次只记录失败，不使用卡片摘要评分`);
                 await logAction({
-                    action: 'platform_job_detail_failed',
+                    action: insufficient ? 'job51_insufficient_detail' : 'platform_job_detail_failed',
                     company: job.company || null,
                     title: job.title,
                     salary: job.salary,
                     externalId: job.externalId,
-                    reason: 'inline_detail_timeout',
+                    reason: insufficient ? job.detailSource : 'inline_detail_timeout',
                     observedTitle: job.observedTitle || null,
                     observedCompany: job.observedCompany || null,
                     observedDetailLength: job.observedDetailLength || 0,
@@ -1655,6 +1689,7 @@
                 await saveState(current);
                 continue;
             }
+            await waitIfPaused();
             const decision = await requestLocal('/get-job-score', 'POST', job);
             const plan = await requestLocal('/api/execution/plan', 'POST', {platform, job, decision});
             if (config.executionMode === 'test' && plan.allowExecute) {
@@ -1668,7 +1703,7 @@
                 company_missing: '公司未识别', below_threshold: '低于阈值',
             };
             const planStatus = config.executionMode === 'test'
-                ? '已拦截'
+                ? '测试模式，未发送'
                 : plan.allowExecute ? '允许自动发送'
                 : `未执行（${blockedLabels[plan.blockedBy] || plan.blockedBy || '未知原因'}）`;
             await addLog(`职位 [${job.title}] 匹配度：${decision.score}｜预计动作：${planned}｜${planStatus}`);
@@ -1711,6 +1746,7 @@
                     });
                     continue;
                 }
+                await waitIfPaused();
                 const autoMode = config.deliveryMode === 'auto';
                 const result = ['job51', 'job51_campus'].includes(platform)
                     ? await execute51JobApplication(job, decision, autoMode, card)
@@ -1741,7 +1777,7 @@
                 return;
             }
         }
-        current = await readState();
+        current = await waitIfPaused();
         if (keywordRemaining(current, maxJobs) > 0 && await advanceResultsPage(current)) return;
         if (!roundProcessed && !Number(current.pageAdvanceCount || 0)) {
             await addLog(`页面诊断：${pageDiagnostics()}`);
@@ -1834,14 +1870,14 @@
         let state = await readState();
         if (state.active && !state.paused) {
             state = {...state, paused: true};
-            await saveState(state);
+            await gmSet(RUN_STATE_KEY + ':pause:' + platform, {startedAt: state.startedAt, paused: true});
             setRunButton(state);
             await addLog('暂停中...');
             return;
         }
         if (state.active && state.paused) {
             state = {...state, paused: false};
-            await saveState(state);
+            await gmSet(RUN_STATE_KEY + ':pause:' + platform, {startedAt: state.startedAt, paused: false});
             setRunButton(state);
             await addLog('继续运行');
             await runEngine();
