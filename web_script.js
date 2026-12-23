@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         goodJobs
+// @name         GoodJobs
 // @namespace    http://tampermonkey.net/
 // @version      2026-12-22.1
-// @description  goodJobs篡改猴插件
+// @description  GoodJobs · BOSS 直聘岗位筛选
 // @match        https://www.zhipin.com/*
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=zhipin.com
 // @grant        GM_xmlhttpRequest

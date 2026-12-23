@@ -1,6 +1,6 @@
 // ==UserScript==
-// @name         goodJobs · 三平台统一脚本
-// @namespace    https://github.com/keyuanrong/resume-agent
+// @name         GoodJobs · 三平台统一脚本
+// @namespace    https://github.com/keyuanrong/GoodJobs
 // @version      2026-12-22.1
 // @description  使用本地规则筛选 BOSS 直聘、智联招聘、前程无忧的岗位
 // @match        http://127.0.0.1/*
@@ -1247,7 +1247,7 @@
                     const runBtn = document.createElement('div');
                     const foldBtn = document.createElement('div');
                     const msgList = document.createElement('div');
-                    ctn.id = 'resume-agent-platform-runner';
+                    ctn.id = 'goodjobs-platform-runner';
                     ctn.style.cssText = 'position:fixed;bottom:16px;left:16px;width:min(380px,calc(100vw - 32px));background-color:rgba(20,30,46,.92);color:#fff;z-index:2147483647;font-size:14px;border-radius:10px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif';
                     btnBox.style.cssText = 'width:100%;height:32px;display:flex;align-items:center;justify-content:flex-end';
                     clearBtn.style.cssText = runBtn.style.cssText = foldBtn.style.cssText = 'width:60px;height:32px;line-height:32px;text-align:center;cursor:pointer;user-select:none';
@@ -2430,7 +2430,7 @@
                     const notice = document.createElement('div');
                     notice.setAttribute('role', 'status');
                     notice.style.cssText = 'position:fixed;bottom:16px;left:16px;max-width:min(340px,85vw);padding:12px 16px;z-index:2147483647;background:#183345;color:white;border-radius:10px;font:14px/1.6 sans-serif';
-                    notice.textContent = 'goodJobs · 校招岗位请在本站手动登录、核对岗位并申请。这里不会自动投递。';
+                    notice.textContent = 'GoodJobs · 校招岗位请在本站手动登录、核对岗位并申请。这里不会自动投递。';
                     const dismiss = document.createElement('button');
                     dismiss.type = 'button';
                     dismiss.textContent = '知道了';
@@ -2939,7 +2939,7 @@
         }
     } catch (error) {
         const panel = document.createElement('div');
-        panel.textContent = `goodJobs 统一脚本执行失败：${error?.message || error}`;
+        panel.textContent = `GoodJobs 统一脚本执行失败：${error?.message || error}`;
         panel.style.cssText = 'position:fixed;left:16px;bottom:16px;z-index:2147483647;padding:12px 16px;border-radius:8px;background:#7f1d1d;color:#fff;font:14px sans-serif';
         (document.body || document.documentElement).appendChild(panel);
     }

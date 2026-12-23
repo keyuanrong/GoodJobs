@@ -19,8 +19,8 @@ def build() -> str:
             if re.match(r'// @(match|grant|connect|noframes)\b', line) and line not in metadata:
                 metadata.append(line)
     return f"""// ==UserScript==
-// @name         goodJobs · 三平台统一脚本
-// @namespace    https://github.com/keyuanrong/resume-agent
+// @name         GoodJobs · 三平台统一脚本
+// @namespace    https://github.com/keyuanrong/GoodJobs
 // @version      {version}
 // @description  使用本地规则筛选 BOSS 直聘、智联招聘、前程无忧的岗位
 // @match        http://127.0.0.1/*
@@ -50,7 +50,7 @@ def build() -> str:
         }}
     }} catch (error) {{
         const panel = document.createElement('div');
-        panel.textContent = `goodJobs 统一脚本执行失败：${{error?.message || error}}`;
+        panel.textContent = `GoodJobs 统一脚本执行失败：${{error?.message || error}}`;
         panel.style.cssText = 'position:fixed;left:16px;bottom:16px;z-index:2147483647;padding:12px 16px;border-radius:8px;background:#7f1d1d;color:#fff;font:14px sans-serif';
         (document.body || document.documentElement).appendChild(panel);
     }}
