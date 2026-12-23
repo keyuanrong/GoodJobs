@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         goodJobs · 三平台统一脚本
 // @namespace    https://github.com/keyuanrong/resume-agent
-// @version      2026-12-16.4
+// @version      2026-12-22.1
 // @description  使用本地规则筛选 BOSS 直聘、智联招聘、前程无忧的岗位
 // @match        http://127.0.0.1/*
 // @match        https://www.zhipin.com/*
@@ -33,7 +33,7 @@
     // The console can check this browser's script version, never its settings or jobs.
     if (location.origin === 'http://127.0.0.1:8000' && location.pathname === '/') {
         const announce = () => window.dispatchEvent(new CustomEvent('goodjobs:ready', {
-            detail: JSON.stringify({version: '2026-12-16.4'}),
+            detail: JSON.stringify({version: '2026-12-22.1'}),
         }));
         window.addEventListener('goodjobs:check', announce);
         announce();
@@ -890,7 +890,11 @@
                 const normalizeIdentity = value => String(value || '').normalize('NFKC').toLowerCase().replace(/[\s（）()【】\[\]·•…⋯，,。.!！?？/\\_-]/g, '');
                 function match51Job(card, jobs) {
                     if (!/^\d+$/.test(card.externalId)) return;
-                    return jobs.find(item => item.externalId === card.externalId);
+                    const job = jobs.find(item => item.externalId === card.externalId);
+                    if (!job || (card.title && job.title && normalizeIdentity(job.title) !== normalizeIdentity(card.title))) return;
+                    if (card.company && job.company && normalizeIdentity(card.company) !== normalizeIdentity(job.company)) return;
+                    if (card.salary && job.salary && card.salary !== job.salary) return;
+                    return job;
                 }
                 function is51JobDescription(value) {
                     const text = String(value || '').trim();
@@ -907,7 +911,7 @@
                 if (window.top !== window.self) return;
 
                 const SERVER = 'http://127.0.0.1:8000';
-                const SCRIPT_VERSION = '2026-12-16.4';
+                const SCRIPT_VERSION = '2026-12-22.1';
                 const APPLICATION_REQUEST_KEY = 'resumeAgent:platformTest:applicationRequest';
                 const APPLICATION_RESPONSE_KEY = 'resumeAgent:platformTest:applicationResponse';
                 const LOG_KEY_PREFIX = 'resumeAgent:platformTest:logs:';
@@ -1486,9 +1490,38 @@
                     url.searchParams.set('scene', '7');
                     return url.toString();
                 };
+                const parse51JobItems = items => {
+                    return items.map(item => {
+                        const externalId = String(item?.jobId || '');
+                        const detail = htmlToText(item?.jobDescribe);
+                        const suppliedUrl = [item?.jobHref, item?.jobUrl, item?.jobDetailUrl, item?.detailUrl, item?.href]
+                            .map(is51JobDetailUrl).find(url => url && job51IdFromUrl(url) === externalId);
+                        return {
+                            externalId,
+                            title: clean(item?.jobName),
+                            externalCampusUrl: [item?.jobHref, item?.jobUrl, item?.jobDetailUrl].find(is51JobCampusUrl) || '',
+                            url: suppliedUrl || '',
+                            company: normalizeCompany(item?.fullCompanyName || item?.companyName),
+                            salary: validSalaryText(item?.provideSalaryString),
+                            detail,
+                            detailSource: is51JobDescription(detail) ? 'search_api' : 'search_api_summary',
+                            detailLength: detail.length,
+                        };
+                    }).filter(job => /^\d+$/.test(job.externalId));
+                };
                 const fetch51JobSearchApi = async (keyword, limit, pageNumber) => {
                     if (platform !== 'job51') return [];
                     const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+                    if (typeof readEmbeddedJob51Search === 'function') {
+                        const read = () => readEmbeddedJob51Search(keyword, pageNumber);
+                        let items = read();
+                        // A filter change can still be loading when the countdown ends.
+                        for (let attempt = 0; Array.isArray(items) && !items.length && attempt < 30; attempt++) {
+                            await sleep(150);
+                            items = read();
+                        }
+                        if (items?.length) return parse51JobItems(items);
+                    }
                     const apiUrl = build51JobSearchApiUrl(keyword, limit, pageNumber);
                     const response = await pageWindow.fetch(apiUrl, {
                         method: 'GET',
@@ -1515,21 +1548,7 @@
                         throw new Error(`搜索接口返回失败：${clean(data?.message) || 'unknown'}`);
                     }
                     const items = Array.isArray(data?.resultbody?.job?.items) ? data.resultbody.job.items : [];
-                    return items.map(item => {
-                        const externalId = String(item?.jobId || '');
-                        const detail = htmlToText(item?.jobDescribe);
-                        const suppliedUrl = [item?.jobHref, item?.jobUrl, item?.jobDetailUrl, item?.detailUrl, item?.href]
-                            .map(is51JobDetailUrl).find(url => url && job51IdFromUrl(url) === externalId);
-                        return {
-                            externalId,
-                            url: suppliedUrl || '',
-                            company: normalizeCompany(item?.fullCompanyName || item?.companyName),
-                            salary: validSalaryText(item?.provideSalaryString),
-                            detail,
-                            detailSource: is51JobDescription(detail) ? 'search_api' : 'search_api_summary',
-                            detailLength: detail.length,
-                        };
-                    }).filter(job => /^\d+$/.test(job.externalId));
+                    return parse51JobItems(items);
                 };
                 const fallbackCardsFromJobLinks = () => {
                     const selectors = platform === 'zhaopin'
@@ -1800,6 +1819,16 @@
                         for (const attr of ['href', 'data-href', 'data-url', 'data-job-url', 'data-link']) {
                             links.push(element.getAttribute(attr));
                         }
+                    }
+                    // 当前站点把真实 ID 放在职位行的 sensorsdata 中，公司和广告也有同名属性。
+                    const metadata = row?.getAttribute('sensorsdata');
+                    if (metadata && metadata.length <= 32768) {
+                        try {
+                            const job = JSON.parse(metadata);
+                            const offered = validSalaryText(job?.jobSalary);
+                            if (title && normalizeIdentity(job?.jobTitle) === normalizeIdentity(title)
+                                && (!salary || !offered || offered === salary)) collectId(job.jobId);
+                        } catch { /* 旧页面仍可从标题链接或 Vue 获取 ID。 */ }
                     }
                     // 只看当前行绑定的单个岗位，不按搜索接口顺序或同名职位猜测 ID。
                     for (const element of [row, card].filter(Boolean)) {
@@ -2599,6 +2628,7 @@
                             if (apiMatch) {
                                 cardJob = {
                                     ...cardJob,
+                                    externalCampusUrl: apiMatch.externalCampusUrl || '',
                                     url: cardJob.url || apiMatch.url,
                                     company: cardJob.company || apiMatch.company,
                                     salary: cardJob.salary || apiMatch.salary,

@@ -54,8 +54,6 @@ async function page({fresh = false, desktop = false, embedded, installed, prefer
     if (url === '/api/app-info') {
       if (appInfoError) throw new Error('Not found');
       body = {desktop, embedded, scriptVersion:'2026-12-16.3'};
-    } else if (url === '/api/quit') {
-      body = {ok:true};
     } else if (url === '/api/product-config') {
       body = {mode: 'manual', strategy};
     } else if (url === '/api/resumes') {
@@ -136,7 +134,7 @@ test('一体版首次打开仅有保存条件、登录运行、查看结果三�
   assert.match(html, /<li id="step2" class="hidden">/);
   const {get, dashboard, window, requests} = await page({fresh:true, desktop:true, embedded:true});
   for (const id of ['scriptSetup','step2','browserHelp']) assert.ok(get(id).classes.has('hidden'), id);
-  for (const id of ['guide','embeddedHelp','quitApp']) assert.ok(!get(id).classes.has('hidden'), id);
+  for (const id of ['guide','embeddedHelp']) assert.ok(!get(id).classes.has('hidden'), id);
   assert.equal(get('step1')['aria-current'], 'step');
   assert.equal(get('manualDeliveryMode').value, 'screen_only');
   assert.equal(get('manualJobsPerKeyword').value, 3);
@@ -158,19 +156,14 @@ test('一体版首次打开仅有保存条件、登录运行、查看结果三�
   assert.deepEqual(requests.filter(r => r.method === 'POST').map(r => r.url), ['/api/strategy/manual']);
 });
 
-test('一体版自动发送保留明确提示，退出依然需要确认', async () => {
-  const {get, window, requests} = await page({desktop:true, embedded:true});
+test('一体版自动发送保留明确提示', async () => {
+  const {get, requests} = await page({desktop:true, embedded:true});
   get('manualDeliveryMode').value = 'auto';
   get('manualForm').emit('input');
   assert.match(get('guideStep').textContent, /允许真实发送/);
   await get('manualForm').emit('submit');
   assert.match(get('guideStep').textContent, /已开启自动发送.*真实打招呼或投递简历/);
-  window.confirm = () => false;
-  await get('quitApp').emit('click');
   assert.equal(requests.at(-1).url, '/api/strategy/manual');
-  window.confirm = () => true;
-  await get('quitApp').emit('click');
-  assert.equal(requests.at(-1).url, '/api/quit');
 });
 
 test('外部浏览器保留安装入口和版本检测，包括未提供 embedded 的旧版服务', async () => {
@@ -227,22 +220,22 @@ test('选择自动发送后，引导明确告知实际操作，旧版脚本不�
   assert.deepEqual(requests.filter(r => r.method === 'POST').map(r => r.url), ['/api/strategy/manual']);
 });
 
-test('仅桌面版显示退出入口，确认后发送本机退出请求，保持已退出提示', async () => {
-  assert.ok((await page()).get('quitApp').classes.has('hidden'));
-  const {get, window, requests} = await page({desktop:true});
-  assert.ok(!get('quitApp').classes.has('hidden'));
-  window.confirm = text => { assert.match(text,/请先暂停/); return false; };
-  await get('quitApp').emit('click');
-  assert.equal(requests.some(r => r.url === '/api/quit'), false);
-  window.confirm = () => true;
-  await get('quitApp').emit('click');
-  window.emit('focus');
-  assert.equal(requests.at(-1).url,'/api/quit');
-  assert.equal(requests.at(-1).method,'POST');
-  assert.equal(requests.at(-1).headers['X-GoodJobs-Quit'], '1');
-  assert.ok(get('consoleMain').classes.has('hidden'));
-  assert.ok(get('siteHeader').classes.has('hidden'));
-  assert.ok(!get('exitNotice').classes.has('hidden'));
+test('控制台不再提供退出按钮，未保存时仍会拦截关窗', async () => {
+  for (const desktop of [false,true]) {
+    const {get, window} = await page({desktop, embedded:desktop});
+    assert.equal(get('quitApp'), undefined);
+    assert.equal(get('exitNotice'), undefined);
+    const blocksClose = () => {
+      let blocked = false;
+      window.listeners.beforeunload({preventDefault() { blocked = true; }});
+      return blocked;
+    };
+    assert.equal(blocksClose(),false);
+    get('manualForm').emit('input');
+    assert.equal(blocksClose(),true);
+    await get('manualForm').emit('submit');
+    assert.equal(blocksClose(),false);
+  }
 });
 
 test('a selected resume creates editable local weights and saves them through the same form', async () => {

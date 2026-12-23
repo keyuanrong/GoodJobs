@@ -8,7 +8,7 @@ import uuid
 import copy
 from pathlib import Path
 from typing import Any
-from fastapi import FastAPI, Body, HTTPException, Request
+from fastapi import FastAPI, Body, HTTPException
 from app_paths import RESOURCE_ROOT, USER_ROOT
 from starlette.responses import HTMLResponse, Response
 from core import replyMsg, isNeedResume, isNeedWorks, evaluateSingleRouteDelivery
@@ -778,21 +778,8 @@ async def app_info():
         version = re.search(r'^//\s+@version\s+(\S+)', script.read(2048), re.MULTILINE)
     if not version:
         raise HTTPException(status_code=500, detail='无法读取脚本版本')
-    return {'name': 'GoodJobs', 'scriptVersion': version[1], 'desktop': hasattr(app.state, 'quit_desktop'),
-            'embedded': hasattr(app.state, 'embedded_host')}
-
-
-@app.post('/api/quit', summary='退出本机桌面应用')
-async def quit_desktop(request: Request):
-    if not hasattr(app.state, 'quit_desktop'):
-        raise HTTPException(status_code=404, detail='当前不是桌面版')
-    host = getattr(app.state, 'embedded_host', '127.0.0.1:8000')
-    if (request.headers.get('origin') != 'http://' + host
-            or request.headers.get('host') != host
-            or request.headers.get('x-goodjobs-quit') != '1'):
-        raise HTTPException(status_code=403, detail='请在本机控制台退出')
-    app.state.quit_desktop()
-    return {'ok': True}
+    embedded = hasattr(app.state, 'embedded_host')
+    return {'name': 'GoodJobs', 'scriptVersion': version[1], 'desktop': embedded, 'embedded': embedded}
 
 
 @app.get('/api/product-config', summary='获取产品配置')

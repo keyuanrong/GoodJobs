@@ -1,7 +1,7 @@
 const state = {
   config: null, draft: null, resumes: [], activeResumeId: null,
   uploadQueue: [], uploading: false, switches: new Map(), dirty: false,
-  embedded: false, exited: false, scanned: 0, scannedAtSave: 0,
+  embedded: false, scanned: 0, scannedAtSave: 0,
 };
 const $ = id => document.getElementById(id);
 async function api(path, options = {}) {
@@ -12,7 +12,6 @@ async function api(path, options = {}) {
 }
 
 function toast(message, error = false) {
-  if (state.exited) return;
   const el = $('toast');
   el.textContent = message;
   el.className = `toast show${error ? ' error' : ''}`;
@@ -108,7 +107,6 @@ async function checkApp() {
     const info = await api('/api/app-info');
     state.embedded = info.embedded === true;
     if (validVersion(info.scriptVersion)) script.expected = info.scriptVersion;
-    $('quitApp').classList.toggle('hidden', info.desktop !== true);
   } catch { /* 版本服务不可用时仍保留筛选设置入口 */ }
   $('embeddedHelp').classList.toggle('hidden', !state.embedded);
   for (const id of ['step2', 'scriptSetup', 'browserHelp']) {
@@ -122,25 +120,6 @@ async function checkApp() {
 }
 $('checkScript').addEventListener('click', () => window.location.reload());
 $('installScript').addEventListener('click', () => { script.installing = true; });
-$('quitApp').addEventListener('click', async () => {
-  const warning = '退出后将停止本机服务，请先暂停正在运行的任务。' + (state.dirty ? '未保存的修改将丢失。' : '');
-  if (!window.confirm(warning + '确定退出吗？')) return;
-  $('quitApp').disabled = true;
-  try {
-    const result = await api('/api/quit', {method:'POST', headers:{'X-GoodJobs-Quit':'1'}});
-    if (!result.ok) throw new Error('退出失败');
-    state.exited = true;
-    state.dirty = false;
-    $('consoleMain').classList.add('hidden');
-    $('siteHeader').classList.add('hidden');
-    $('toast').classList.remove('show');
-    $('exitNotice').classList.remove('hidden');
-  } catch {
-    $('quitApp').disabled = false;
-    toast('无法确认退出，请检查 GoodJobs 是否仍在运行。', true);
-  }
-});
-
 const weights = {
   manualTitlePositive: 'title_strong_keywords',
   manualDetailPositive: 'detail_infra_keywords',
@@ -540,7 +519,6 @@ window.addEventListener('beforeunload', event => {
   event.returnValue = true;
 });
 window.addEventListener('focus', () => {
-  if (state.exited) return;
   // 新脚本需重载后才会注入。编辑或上传过程中不自动刷新。
   if (script.installing) {
     script.installing = false;

@@ -4,7 +4,7 @@
 
 ## 新手从这里开始
 
-**[下载介绍视频《多行业求职全流程》](https://github.com/keyuanrong/resume-agent/releases/download/v2026.1216.4/GoodJobs-Tour.mp4)**（1 分 34 秒，约 25 MB） · [查看发布说明和文件校验值](https://github.com/keyuanrong/resume-agent/releases/tag/v2026.1216.4)
+**[下载介绍视频《多行业求职全流程》](https://github.com/keyuanrong/resume-agent/releases/download/v2026.1222.1/GoodJobs-Tour.mp4)**（1 分 34 秒，约 25 MB） · [查看发布说明和文件校验值](https://github.com/keyuanrong/resume-agent/releases/tag/v2026.1222.1)
 
 视频从选择简历、在本机分析开始，演示如何调整岗位和评分条件、只在 BOSS 直聘打招呼，以及查看处理记录。公司黑名单从 00:41 开始，七天去重从 01:20 开始。片中的岗位和沟通记录均为示例。
 
@@ -12,8 +12,8 @@
 
 | 电脑 | 点击下载桌面版 | 双击打开 |
 | --- | --- | --- |
-| Windows x64 | [Windows 一体版（约 178 MB）](https://github.com/keyuanrong/resume-agent/releases/download/v2026.1216.4/GoodJobs-Windows-x64.zip) | `GoodJobs.exe`，请保留同一文件夹中的其他文件 |
-| Apple 芯片 Mac（M 系列） | [Mac 一体版（约 142 MB）](https://github.com/keyuanrong/resume-agent/releases/download/v2026.1216.4/GoodJobs-macOS-arm64.zip) | `GoodJobs.app`，访达里可能显示为 GoodJobs |
+| Windows x64 | [Windows 一体版（约 178 MB）](https://github.com/keyuanrong/resume-agent/releases/download/v2026.1222.1/GoodJobs-Windows-x64.zip) | `GoodJobs.exe`，请保留同一文件夹中的其他文件 |
+| Apple 芯片 Mac（M 系列） | [Mac 一体版（约 142 MB）](https://github.com/keyuanrong/resume-agent/releases/download/v2026.1222.1/GoodJobs-macOS-arm64.zip) | `GoodJobs.app`，访达里可能显示为 GoodJobs |
 
 请按表格选择压缩包。GitHub 的「Code → Download ZIP」和「Source code」提供开发用源码。
 
@@ -23,7 +23,7 @@
 2. **登录运行**　点控制台右侧的招聘平台。首次使用时，在 GoodJobs 打开的窗口里登录该平台。进入职位搜索页，点左下角「开始」。倒计时期间可以调整地区、薪资，运行中可暂停或继续。
 3. **查看结果**　回到控制台，点顶部「处理记录」查看评分和跳过原因。可在 GoodJobs 菜单选择「返回控制台」，或按 Mac 的 `⌘+1`、Windows 的 `Ctrl+1`。
 
-结束时先暂停任务，再点控制台右上角「退出应用」。关闭控制台主窗口也会退出整个应用。下次打开会保留已保存的设置，请先确认发送模式再点「开始」。
+结束时先暂停任务，再关闭控制台主窗口。若有未保存的修改，点「取消」可继续编辑，点「放弃修改并退出」会丢弃本次修改并退出应用。下次打开会保留已保存的设置，请先确认发送模式再点「开始」。
 
 ### 遇到问题
 
@@ -96,5 +96,7 @@ node --test test_*.cjs
 - **源码版**　安装 Chrome 后运行 `node tests/browser_smoke.cjs`。测试会临时解压 `GoodJobs.zip`、启动独立服务，验证三平台只筛选流程，以及智联和前程无忧的投递回执、控制台统计和处理记录。
 
 两组测试都使用模拟招聘页面，无法验证真实账号登录、线上页面变化或实际发送结果。
+
+在 macOS 上构建桌面版后，可单独运行 `node tests/job51_live_screen.cjs --live` 检查前程无忧真实网页。测试使用临时目录和未登录的浏览器，从首页开始，每个关键词筛选 3 条，逐条核对岗位 ID、职位名、公司和评分，并检查打招呼与投递次数均为 0。测试需要联网，网站要求登录或验证时无法通过。
 
 适配器与本地接口说明见[架构说明](docs/ARCHITECTURE.md)。

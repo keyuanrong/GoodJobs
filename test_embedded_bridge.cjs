@@ -54,7 +54,7 @@ function fixture() {
     const env = {
       require: name => { assert.equal(name,'electron'); return {ipcRenderer,contextBridge}; },
       window, location:new URL(href), module:{exports:{}}, setTimeout, clearTimeout,
-      document:{readyState:'complete'},
+      document:{readyState:'complete', addEventListener() {}},
     };
     vm.runInNewContext(template.replace('/* GOODJOBS_USERSCRIPT */', `
       globalThis.probe = {module, GM_getValue, GM_setValue, GM_deleteValue, GM_addValueChangeListener,

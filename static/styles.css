@@ -31,8 +31,6 @@ nav a:hover, .overview a:hover { text-decoration: underline; }
 .heading, .section-title, .upload-item-head { justify-content: space-between; gap: 12px; }
 .heading { margin: 24px 0 18px; }
 .heading h1 { margin-right: auto; }
-#quitApp { color: var(--muted); }
-#exitNotice { margin-top: 10vh; text-align: center; }
 .heading p, .muted, .footnote, footer { font-size: 14px; color: var(--muted); }
 .pill { display: inline-flex; align-items: center; gap: 7px; flex-shrink: 0; font-size: 13px; font-weight: 550; color: var(--muted); }
 #saveState { border-radius: 20px; background: #e0f0e6; color: var(--green); padding: 6px 13px; }
@@ -131,7 +129,7 @@ footer { text-align: center; margin: 23px 0 34px; font-size: 13px; }
 }
 @media (max-width: 540px) {
   nav { min-height: 60px; height: auto; gap: 5px 11px; flex-wrap: wrap; padding-block: 10px; }
-  nav a, #quitApp { font-size: 13px; }
+  nav a { font-size: 13px; }
   .brand { font-size: 17px; gap: 5px; }
   .brand svg { width: 27px; }
   .card { padding: 18px; }

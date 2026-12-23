@@ -31,11 +31,19 @@ const pages = {
     <button class="btn-startchat" data-url="/should-not-contact" redirect-url="/should-not-chat">立即沟通</button>`,
   'www.51job.com/': '前程无忧首页',
   'we.51job.com/pc/search': `<div class="joblist-item">
-    <div class="joblist-item-jobname"><span class="jname">${job}</span></div>
-    <span class="cname">${company}</span><span class="sal">2-4万</span><button>立即投递</button></div>
-    <script>document.querySelector('.joblist-item').__vueParentComponent = {props:{jobInfo:{
-      jobId:101,jobName:'${job}',companyName:'${company}',provideSalaryString:'2-4万'
-    }}};</script>`,
+    <div class="joblist-item-job" sensorsdata='{"jobId":"101","jobTitle":"${job}","jobSalary":"2-4万"}'>
+      <div class="joblist-item-jobname"><span class="jname">${job}</span></div>
+      <span class="cname">${company}</span><span class="sal">2-4万</span><button>立即投递</button>
+    </div></div>
+    <script>
+      function search(attempt) {
+        const xhr = new XMLHttpRequest();
+        xhr.open('GET', '/api/job/search-pc?keyword=' + encodeURIComponent('${job}') + '&pageNum=1&mock=' + attempt);
+        if (attempt === 1) xhr.onload = () => search(2);
+        xhr.send();
+      }
+      search(1);
+    </script>`,
   'www.zhaopin.com/': '智联首页',
   'www.zhaopin.com/jobs': `<div class="job-card"><div class="job-card__name">${job}</div>
     <div class="job-card__company-name">${company}</div></div>
@@ -85,6 +93,7 @@ async function prepare(app, fixtures = pages) {
         const path = url.host + url.pathname;
         globalThis.smokeRequests.push({platform, path, method:request.method});
         if (path === 'we.51job.com/api/job/search-pc') {
+          if (url.searchParams.get('mock') !== '2') return new Response('<html></html>');
           return Response.json({status:'1',resultbody:{job:{items:[
             {jobId:101,jobDescribe:description,companyName:company},
           ]}}});
@@ -105,7 +114,7 @@ async function prepare(app, fixtures = pages) {
   assert.equal((await fetch(url)).status,403);
   assert.equal((await fetch(url,{headers:{'X-GoodJobs-Session':'bad-ticket'}})).status,403);
   assert.ok(await page.locator('#embeddedHelp').isVisible());
-  assert.ok(await page.locator('#quitApp').isVisible());
+  assert.equal(await page.locator('#quitApp, #exitNotice').count(),0);
   assert.doesNotMatch(await page.locator('body').innerText(), /油猴|Tampermonkey|连接脚本|安装或更新脚本/);
   assert.equal(await page.locator('.platform-item').count(),3);
   return page;
@@ -145,6 +154,44 @@ async function scan(platform, tab) {
   }
 }
 
+async function checkUnsavedClose(app, page) {
+  await page.fill('#manualKeywords','未保存的岗位');
+  // Dismiss Chromium's automation dialog so Electron receives the unload veto.
+  page.on('dialog', prompt => prompt.dismiss().catch(() => {}));
+  await app.evaluate(({dialog}) => {
+    globalThis.closePrompts = [];
+    dialog.showMessageBoxSync = (_win, options) => {
+      globalThis.closePrompts.push(options);
+      return globalThis.discardChanges ? 1 : 0;
+    };
+  });
+  for (const quit of [false, true]) {
+    const prompt = await app.evaluate(({app, BrowserWindow}, quit) => {
+      const win = BrowserWindow.getAllWindows()[0];
+      return new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error('Missing close prompt')), 5000);
+        win.webContents.once('will-prevent-unload', () => {
+          clearTimeout(timeout);
+          resolve(globalThis.closePrompts.at(-1));
+        });
+        if (quit) app.quit();
+        else win.close();
+      });
+    }, quit);
+    assert.deepEqual(prompt.buttons,['取消','放弃修改并退出']);
+    assert.equal(prompt.defaultId,0);
+    assert.equal(prompt.cancelId,0);
+    assert.equal(await page.inputValue('#manualKeywords'),'未保存的岗位');
+    assert.equal(await page.evaluate(async () => (await fetch('/api/app-info')).status),200);
+  }
+  const closed = app.waitForEvent('close',{timeout:10000});
+  await app.evaluate(({BrowserWindow}) => {
+    globalThis.discardChanges = true;
+    BrowserWindow.getAllWindows()[0].close();
+  });
+  await closed;
+}
+
 async function check() {
   const dir = mkdtempSync(join(tmpdir(),'GoodJobs 测试 '));
   let app;
@@ -163,7 +210,17 @@ async function check() {
         w.on('pageerror', e => console.log('mock page error',e.message));
       });
     }
+    try {
+      await checkUnsavedClose(app, await prepare(app));
+    } catch (error) {
+      // A failed cancellation assertion can leave the test window refusing to close.
+      await app.evaluate(({app}) => app.exit(1)).catch(() => {});
+      app = null;
+      throw error;
+    }
+    app = await start();
     const page = await prepare(app);
+    assert.notEqual(await page.inputValue('#manualKeywords'),'未保存的岗位');
     await page.waitForSelector('#step1[aria-current=step]');
     assert.equal(await page.locator('#guide li:visible').count(),3);
     assert.equal(await page.locator('#manualJobsPerKeyword').inputValue(),'3');
@@ -179,7 +236,7 @@ async function check() {
     await Promise.all(Object.entries(tabs).map(([platform,tab]) => scan(platform,tab)));
     const requests = await app.evaluate(() => globalThis.smokeRequests);
     assert.ok(requests.some(r => r.platform === 'boss' && r.path === 'www.zhipin.com/job_detail/demo.html'));
-    assert.ok(requests.some(r => r.platform === 'job51' && r.path === 'we.51job.com/api/job/search-pc'));
+    assert.equal(requests.filter(r => r.platform === 'job51' && r.path === 'we.51job.com/api/job/search-pc').length, 2);
     assert.deepEqual(requests.filter(r => r.method !== 'GET' || r.path.includes('should-not-')),[]);
     const metrics = await page.evaluate(() => fetch('/api/dashboard').then(r=>r.json()));
     assert.deepEqual([metrics.scanned,metrics.scored,metrics.recommended,metrics.greetings,metrics.applied,metrics.unconfirmed],
@@ -188,7 +245,11 @@ async function check() {
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     await page.waitForSelector('#step4[aria-current=step]');
     await page.click('#finishGuide');
-    await app.close();
+    const cleanClose = app.waitForEvent('close',{timeout:10000});
+    await app.evaluate(({BrowserWindow}) => {
+      BrowserWindow.getAllWindows().find(w => new URL(w.webContents.getURL()).hostname === '127.0.0.1').close();
+    });
+    await cleanClose;
     app = await start();
     const restored = await prepare(app, detailPages);
     assert.equal(await restored.inputValue('#manualKeywords'),job);
@@ -209,7 +270,7 @@ async function check() {
     assert.deepEqual([stats.scanned,stats.scored,stats.recommended,stats.greetings,stats.applied,stats.unconfirmed],
       [5,5,5,0,0,0]);
     const closed = app.waitForEvent('close',{timeout:15000});
-    await restored.evaluate(() => { window.confirm = () => true; document.querySelector('#quitApp').click(); });
+    await app.evaluate(({app}) => app.quit());
     await closed;
     app = null;
     console.log('Embedded desktop OK: 3-step guide, real preloads, 5 offline scans, no contacts, persistent settings and site storage, clean shutdown.');

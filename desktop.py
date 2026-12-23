@@ -43,15 +43,11 @@ def main():
             timeout_graceful_shutdown=4, proxy_headers=False,
         ))
 
-        def stop():
-            server.should_exit = True
-
         def watch_parent():
             # EOF also occurs when the parent process crashes.
             os.read(sys.stdin.fileno(), 1)
-            stop()
+            server.should_exit = True
 
-        app.state.quit_desktop = stop
         threading.Thread(target=watch_parent, daemon=True).start()
         server.run(sockets=[sock])
 

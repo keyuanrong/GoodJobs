@@ -326,3 +326,34 @@ test('51job does not overwrite a receipt received while verifying the current mo
   assert.equal(counters.clicks, 0);
   assert.equal(values.get(api.APPLICATION_RESPONSE_KEY), receipt);
 });
+
+test('51job reads the current job row without Vue; mismatched metadata never identifies a job', async () => {
+  const {api, context} = runner();
+  context.readEmbeddedJob51Props = () => null;
+  const metadata = {jobId: '170841879', jobTitle:'测试工程师', jobSalary:'2-4万'};
+  function row(data, id) {
+    const {card} = fixture({id});
+    const query = card.querySelector;
+    card.querySelector = selector => selector === '.joblist-item-job'
+      ? element('', {sensorsdata:data}) : query(selector);
+    return card;
+  }
+  const current = row(JSON.stringify(metadata));
+  const job = await api.extractCard(current, 0);
+  assert.equal(job.externalId, metadata.jobId);
+  assert.equal(api.matches51JobCard(current, job), true);
+  for (const stale of ['{', ...[{jobTitle:'另一职位'}, {jobSalary:'3-6万'}, {jobId:'bad'}]
+    .map(delta => JSON.stringify({...metadata, ...delta}))]) {
+    assert.equal((await api.extractCard(row(stale), 0)).externalId, 'job51-0');
+  }
+  assert.equal((await api.extractCard(row(JSON.stringify(metadata), '102'), 0)).externalId, 'job51-0');
+});
+
+test('51job verifies job fields when matching search results by numeric ID', () => {
+  const {match51Job} = require('./multi_platform_test.user.js');
+  const job = {externalId:'101', title:'测试工程师', company:'示例公司', salary:'2-4万'};
+  assert.equal(match51Job(job, [{...job, externalId:'102'}, job]), job);
+  for (const conflict of [{company:'其他公司'}, {title:'其他岗位'}, {salary:'3-6万'}]) {
+    assert.equal(match51Job(job, [{...job, ...conflict}]), undefined);
+  }
+});

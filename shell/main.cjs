@@ -164,6 +164,22 @@ function consoleWindow(url, primary = false) {
   });
   if (primary) {
     dashboard = win;
+    let closing = false;
+    win.on('close', () => { closing = true; });
+    wc.on('will-prevent-unload', event => {
+      // The dashboard only blocks unload when the form has unsaved edits.
+      const exiting = closing;
+      closing = false;
+      const choice = dialog.showMessageBoxSync(win, {
+        type:'warning', title:'GoodJobs',
+        message:exiting ? '有未保存的修改，确定退出 GoodJobs 吗？' : '有未保存的修改，确定离开此页面吗？',
+        detail:exiting ? '退出会丢失本次修改，并停止正在运行的任务。' : '离开后，本次修改将丢失。',
+        buttons:['取消', exiting ? '放弃修改并退出' : '放弃修改并离开'],
+        defaultId:0, cancelId:0,
+      });
+      // In Electron, preventing this event overrides the page's unload veto.
+      if (choice === 1) event.preventDefault();
+    });
     win.on('closed', () => { if (!stopping) app.quit(); });
   }
   win.loadURL(url).catch(() => {
@@ -204,7 +220,8 @@ if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on('second-instance', () => focus(dashboard));
   app.on('activate', () => focus(dashboard));
-  app.on('before-quit', stop);
+  // before-quit can still be cancelled by the dashboard. Keep its service alive.
+  app.on('will-quit', stop);
   app.on('window-all-closed', () => app.quit());
   app.whenReady().then(init).catch(e => fail(e.message));
 }

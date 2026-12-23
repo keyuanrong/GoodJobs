@@ -59,6 +59,59 @@
       .then(response => finish(onload, response), () => finish(onerror));
   };
 
+  // The search page may receive HTML before its own XHR returns the job list.
+  // Observe only this document's search results, without replaying the request.
+  let search51 = null;
+  function readEmbeddedJob51Search(keyword, page) {
+    return search51?.keyword === keyword && search51.page === page ? search51.items : null;
+  }
+  if (host === 'we.51job.com' && location.pathname === '/pc/search') {
+    const eventName = 'goodjobs:job51-results';
+    document.addEventListener(eventName, event => {
+      if (typeof event.detail !== 'string' || event.detail.length > 3000000) return;
+      try {
+        const result = JSON.parse(event.detail);
+        if (Array.isArray(result?.items) && result.items.length <= 100) search51 = result;
+      } catch { /* Ignore malformed page data. */ }
+    });
+    try {
+      contextBridge.executeInMainWorld({
+        args: [eventName],
+        func: name => {
+          const original = XMLHttpRequest.prototype.open;
+          let latest = 0;
+          XMLHttpRequest.prototype.open = function (...args) {
+            const result = original.apply(this, args);
+            let url;
+            try { url = new URL(args[1], location.href); } catch { return result; }
+            if (url.origin !== location.origin || url.pathname !== '/api/job/search-pc') return result;
+            const request = ++latest;
+            const keyword = url.searchParams.get('keyword');
+            const page = Number(url.searchParams.get('pageNum') || 1);
+            const publish = items => document.dispatchEvent(new CustomEvent(name, {
+              detail: JSON.stringify({keyword, page, items}),
+            }));
+            publish([]);
+            this.addEventListener('load', () => {
+              if (request !== latest || this.status !== 200) return;
+              try {
+                const data = this.responseType === 'json' ? this.response : JSON.parse(this.responseText);
+                const jobs = data?.resultbody?.job?.items;
+                if (String(data?.status) !== '1' || !Array.isArray(jobs)) return;
+                publish(jobs.slice(0, 100).map(({jobId, jobName, companyName, fullCompanyName,
+                  provideSalaryString, jobHref, jobUrl, jobDetailUrl, jobDescribe}) => ({
+                  jobId, jobName, companyName, fullCompanyName, provideSalaryString,
+                  jobHref, jobUrl, jobDetailUrl, jobDescribe,
+                })));
+              } catch { /* Non-JSON replies have no usable job data. */ }
+            }, {once: true});
+            return result;
+          };
+        },
+      });
+    } catch { /* Older shells still have the detail-page fallback. */ }
+  }
+
   // Vue stores the card ID on a main-world wrapper that isolated DOM wrappers
   // cannot see. Resolve this exact node synchronously and copy only job fields.
   function readEmbeddedJob51Props(element) {

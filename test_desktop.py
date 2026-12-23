@@ -1,8 +1,8 @@
-"""The console may describe its script anywhere, but only its desktop instance can quit."""
+"""Desktop metadata, application lifecycle and local profile isolation."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 import re
 
 from fastapi.testclient import TestClient
@@ -25,19 +25,11 @@ class DesktopTests(TestCase):
         with TemporaryDirectory() as tmp, patch.object(main, 'STATIC_PATH', Path(tmp) / 'static'):
             self.assertEqual(self.client.get('/api/app-info').status_code, 404)
 
-    def test_quit_requires_current_desktop_origin_and_explicit_header(self):
-        headers = {'Origin':'http://127.0.0.1:8000', 'X-GoodJobs-Quit':'1'}
-        self.assertEqual(self.client.post('/api/quit', headers=headers).status_code, 404)
-        stop = Mock()
-        with patch.object(main.app.state, 'quit_desktop', stop, create=True):
+    def test_only_the_desktop_shell_controls_shutdown(self):
+        with patch.object(main.app.state, 'embedded_host', '127.0.0.1:8000', create=True):
             self.assertTrue(self.client.get('/api/app-info').json()['desktop'])
-            for changes in [{'Origin':''}, {'Origin':'https://example.invalid'}, {'X-GoodJobs-Quit':''},
-                            {'Host':'other.local:8000'}]:
-                result = self.client.post('/api/quit', headers={**headers, **changes})
-                self.assertEqual(result.status_code, 403)
-            stop.assert_not_called()
-            self.assertEqual(self.client.post('/api/quit', headers=headers).json(), {'ok':True})
-            stop.assert_called_once_with()
+            headers = {'Origin':'http://127.0.0.1:8000', 'X-GoodJobs-Quit':'1'}
+            self.assertEqual(self.client.post('/api/quit', headers=headers).status_code, 404)
 
     def test_desktop_folder_and_first_run_do_not_import_the_project_profile(self):
         with TemporaryDirectory() as tmp, patch.object(app_paths.Path, 'home', return_value=Path(tmp)):
