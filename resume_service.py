@@ -9,7 +9,7 @@ from pathlib import Path
 from product_store import RESUME_DIR, delete_resume_record, get_resume_record, save_resume_record
 
 
-ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md", ".png", ".jpg", ".jpeg", ".webp"}
+LOCAL_EXTENSIONS = {".pdf", ".docx", ".txt", ".md"}
 MAX_RESUME_BYTES = 12 * 1024 * 1024
 
 
@@ -31,8 +31,8 @@ def save_resume(name: str, mime_type: str, data_base64: str) -> dict:
 
     safe_name = _safe_filename(name)
     extension = Path(safe_name).suffix.lower()
-    if extension not in ALLOWED_EXTENSIONS:
-        raise ValueError("仅支持 PDF、DOCX、TXT、Markdown、PNG、JPG 和 WebP")
+    if extension not in LOCAL_EXTENSIONS:
+        raise ValueError("请上传带可复制文字的 PDF、DOCX、TXT 或 Markdown 简历")
 
     resume_id = uuid.uuid4().hex
     RESUME_DIR.mkdir(parents=True, exist_ok=True)
@@ -81,7 +81,7 @@ def get_resume_for_agent(resume_id: str) -> dict:
         reader = PdfReader(str(path))
         text = "\n".join((page.extract_text() or "") for page in reader.pages).strip()
         if not text:
-            raise ValueError("PDF 没有可提取文本；扫描版简历请上传 JPG/PNG 图片")
+            raise ValueError("PDF 没有可提取文本；请上传可复制文字的 PDF、DOCX、TXT 或 Markdown 简历")
         return {"kind": "text", "text": text, "record": record}
     if extension == ".docx":
         try:
@@ -95,11 +95,17 @@ def get_resume_for_agent(resume_id: str) -> dict:
 
 
 def get_resume_text_local(resume_id: str) -> dict:
-    """读取可在本地解析的简历；图片不使用云端 OCR，避免隐式产生费用或上传数据。"""
+    """读取文字简历，或复用旧版已保存在本地的图片转录。"""
     resume = get_resume_for_agent(resume_id)
-    if resume.get("kind") != "text":
-        raise ValueError("免费本地模式暂不支持图片文字识别，请上传可复制文字的 PDF、DOCX、TXT 或 Markdown")
-    return resume
+    if resume["kind"] == "text":
+        return resume
+    record = resume["record"]
+    cache = _absolute_resume_path(record).with_suffix(".ocr.txt")
+    if cache.is_file():
+        text = cache.read_text(encoding="utf-8").strip()
+        if text:
+            return {"kind": "text", "text": text, "record": record}
+    raise ValueError("这份图片简历没有本地转录，请上传可复制文字的 PDF、DOCX、TXT 或 Markdown")
 
 
 def delete_resume(resume_id: str) -> dict:

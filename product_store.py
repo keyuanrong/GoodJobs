@@ -4,8 +4,13 @@ import copy
 import json
 from pathlib import Path
 from typing import Any
-import keyring
 
+try:
+    import keyring  # Optional, only used to migrate old provider keys.
+except ImportError:
+    keyring = None
+
+from app_paths import USER_ROOT
 from model_providers import get_provider
 
 
@@ -13,7 +18,7 @@ class KeyringUnavailableError(RuntimeError):
     pass
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = USER_ROOT
 DATA_DIR = ROOT / "data"
 CONFIG_PATH = DATA_DIR / "product_config.json"
 SECRETS_PATH = DATA_DIR / "secrets.json"
@@ -42,7 +47,7 @@ DEFAULT_PRODUCT_CONFIG: dict[str, Any] = {
         "excludedKeywords": [],
         "companyBlockKeywords": [],
         "threshold": 80,
-        "jobsPerKeyword": 20,
+        "jobsPerKeyword": 3,
         "deliveryMode": "screen_only",
         "resumeId": None,
         "targetRoles": [],
@@ -50,7 +55,6 @@ DEFAULT_PRODUCT_CONFIG: dict[str, Any] = {
         "scoring": {},
     },
     "candidateProfile": {},
-    "agentQuestions": [],
     "platforms": {
         "boss": {"enabled": True},
         "zhaopin": {"enabled": False},
@@ -86,22 +90,40 @@ def _write_json(path: Path, value: Any) -> None:
     temp_path.replace(path)
 
 
+def _apply_local_mode(config: dict) -> None:
+    config['mode'] = 'manual'
+    config.pop('agentQuestions', None)
+    strategy = config.get('strategy', {})
+    if not isinstance(strategy, dict):
+        strategy = config['strategy'] = copy.deepcopy(DEFAULT_PRODUCT_CONFIG['strategy'])
+    if strategy.get('source') == 'agent':
+        strategy['source'] = 'manual'
+    strategy['deliveryMode'] = 'auto' if strategy.get('deliveryMode') == 'auto' else 'screen_only'
+    strategy.pop('resumeDelivery', None)
+    # 旧服务端模块还能读取模型设置，但产品配置不能重新启用模型。
+    agent = config['agent'] if isinstance(config.get('agent'), dict) else {}
+    agent['enabled'] = False
+    agent.pop('apiKey', None)
+    agent.pop('hasApiKey', None)
+    config['agent'] = agent
+
+
 def get_product_config(*, public: bool = True) -> dict:
     stored = _read_json(CONFIG_PATH, {})
     config = _deep_merge(DEFAULT_PRODUCT_CONFIG, stored if isinstance(stored, dict) else {})
-    strategy = config.get('strategy', {})
-    strategy['deliveryMode'] = 'auto' if strategy.get('deliveryMode') == 'auto' else 'screen_only'
-    strategy.pop('resumeDelivery', None)
-    config['agent'].pop('apiKey', None)
-    if config['agent'].get('provider') == 'qwen':
-        config['agent']['provider'] = 'bailian'
+    # 已保存的早期配置使用隐式 20 条上限，只有新用户从 3 条开始。
+    strategy = stored.get('strategy') if isinstance(stored, dict) else None
+    if isinstance(strategy, dict) and strategy.get('confirmed') is True and 'jobsPerKeyword' not in strategy:
+        config['strategy']['jobsPerKeyword'] = 20
+    _apply_local_mode(config)
     if public:
-        config["agent"]["hasApiKey"] = bool(get_api_key(config['agent']['provider']))
+        config.pop('agent', None)
     return config
 
 
 def save_product_config(update: dict, *, replace_strategy: bool = False) -> dict:
     current = get_product_config(public=False)
+    update = {key: value for key, value in update.items() if key not in {'agent', 'agentQuestions', 'mode'}}
     merged = _deep_merge(current, update)
     # 一份简历对应一套完整策略。生成新策略时必须整体替换，不能把上一份
     # 简历词库中的字典键递归合并进来。
@@ -109,23 +131,7 @@ def save_product_config(update: dict, *, replace_strategy: bool = False) -> dict
         merged["strategy"] = copy.deepcopy(update["strategy"])
     if replace_strategy and isinstance(update.get("candidateProfile"), dict):
         merged["candidateProfile"] = copy.deepcopy(update["candidateProfile"])
-    strategy = merged.get('strategy', {})
-    strategy['deliveryMode'] = 'auto' if strategy.get('deliveryMode') == 'auto' else 'screen_only'
-    strategy.pop('resumeDelivery', None)
-    # 密钥只写入系统密钥库，绝不进入普通配置和 Git。
-    agent_update = update.get("agent") if isinstance(update, dict) else None
-    provider = merged.get('agent', {}).get('provider', 'bailian')
-    if provider == 'qwen':
-        provider = 'bailian'
-        merged['agent']['provider'] = provider
-    get_provider(provider)
-    merged['agent']['providerName'] = get_provider(provider).name
-    merged['agent']['baseUrl'] = get_provider(provider).chat_url
-    if isinstance(agent_update, dict) and "apiKey" in agent_update:
-        if str(agent_update.get('apiKey') or '').strip():
-            set_api_key(str(agent_update['apiKey']), provider)
-    merged.get("agent", {}).pop("apiKey", None)
-    merged.get("agent", {}).pop("hasApiKey", None)
+    _apply_local_mode(merged)
     if merged.get("executionMode") not in {"test", "live"}:
         merged["executionMode"] = "test"
     _write_json(CONFIG_PATH, merged)

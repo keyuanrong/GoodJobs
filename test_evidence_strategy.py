@@ -52,53 +52,26 @@ class EvidenceStrategyTests(unittest.TestCase):
         self.assertEqual(result['detail_infra_matches'], [])
         self.assertEqual(result['explicit_vla_matches'], [])
 
-    def test_agent_mode_analyzes_text_locally_and_reuses_local_strategy(self):
+    def test_local_resume_analysis_and_strategy_respect_the_selected_direction(self):
         resume = {'kind': 'text', 'text': RESUME, 'record': {'name': 'resume.pdf'}}
-        with patch.object(main, 'get_resume_for_agent', return_value=resume), \
-             patch.object(main, 'get_resume_text_local', return_value=resume), \
-             patch.object(main.asyncio, 'to_thread', side_effect=_in_process), \
-             patch.object(main, 'get_agent', side_effect=AssertionError('text analysis must stay local')), \
-             patch.object(main, 'save_product_config', return_value={}):
-            analyzed = asyncio.run(main.api_agent_analyze_resume({'resumeId': 'sample'}))
-        draft = analyzed['draftStrategy']
-        self.assertIn('π0.5', draft['preferredSkills'])
-        self.assertNotIn('Sim2Real', draft['preferredSkills'])
-        self.assertEqual([item['id'] for item in analyzed['questions']],
-                         ['targetRoles', 'preferredSkills', 'excludedKeywords'])
-        self.assertEqual(analyzed['recommendedDirectionId'], 'robot_vla')
-        self.assertIn('robot_vla', [item['id'] for item in analyzed['candidateDirections']])
-        saved = {'mode': 'agent', 'strategy': draft, 'candidateProfile': analyzed['profile'],
-                 'agentQuestions': analyzed['questions']}
-        with patch.object(main, 'get_product_config', return_value=saved), \
-             patch.object(main, 'get_resume_for_agent', return_value=resume), \
-             patch.object(main, 'get_resume_text_local', return_value=resume), \
-             patch.object(main.asyncio, 'to_thread', side_effect=_in_process), \
-             patch.object(main, 'get_agent', side_effect=AssertionError('strategy generation must stay local')), \
-             patch.object(main, 'save_product_config', return_value={}):
-            final = asyncio.run(main.api_agent_build_strategy({'answers': {
-                'targetRoles': 'VLA算法实习生', 'preferredSkills': 'π0.5，Sim2Real',
-            }}))
-        self.assertEqual(final['searchKeywords'], ['VLA算法实习生'])
-        self.assertIn('π0.5', final['preferredSkills'])
-        self.assertNotIn('Sim2Real', final['preferredSkills'])
-        self.assertIn('Sim2Real', final['ignoredPreferredSkills'])
-        self.assertNotIn('强化学习', final['scoring']['title_medium_keywords'])
-
-    def test_agent_mode_respects_explicit_direction_selection(self):
-        resume = {'kind': 'text', 'text': RESUME, 'record': {'name': 'resume.pdf'}}
-        saved = {'mode': 'agent', 'strategy': {'resumeId': 'sample', 'directionId': 'robot_vla'}}
-        with patch.object(main, 'get_product_config', return_value=saved), \
-             patch.object(main, 'get_resume_for_agent', return_value=resume), \
+        with patch.object(main, 'get_resume_text_local', return_value=resume), \
              patch.object(main.asyncio, 'to_thread', side_effect=_in_process), \
              patch.object(main, 'save_product_config', return_value={}) as save:
-            final = asyncio.run(main.api_agent_build_strategy({
-                'directionId': 'backend', 'answers': {'preferredSkills': 'π0.5'},
-            }))
-        self.assertEqual(final['directionId'], 'backend')
-        self.assertIn('后端开发工程师', final['searchKeywords'])
-        self.assertNotIn('VLA算法工程师', final['searchKeywords'])
-        self.assertNotIn('π0.5', final['preferredSkills'])
-        self.assertIn('后端开发', save.call_args.args[0]['candidateProfile']['summary'])
+            analyzed = asyncio.run(main.api_local_analyze_resume({'resumeId': 'sample'}))
+            save.assert_not_called()
+            vla = asyncio.run(main.api_local_build_strategy({
+                'resumeId': 'sample', 'directionId': 'robot_vla',
+            }))['draftStrategy']
+            backend = asyncio.run(main.api_local_build_strategy({
+                'resumeId': 'sample', 'directionId': 'backend',
+            }))['draftStrategy']
+        self.assertEqual(analyzed['recommendedDirectionId'], 'robot_vla')
+        self.assertIn('π0.5', vla['preferredSkills'])
+        self.assertNotIn('Sim2Real', vla['preferredSkills'])
+        self.assertIn('后端开发工程师', backend['searchKeywords'])
+        self.assertNotIn('π0.5', backend['preferredSkills'])
+        self.assertFalse(backend['confirmed'])
+        self.assertEqual(save.call_args.args[0]['strategy']['source'], 'local_resume')
 
     def test_image_transcription_preserves_model_version_before_local_generation(self):
         image = {'kind': 'image', 'dataUrl': 'data:image/png;base64,AAAA'}
@@ -109,13 +82,14 @@ class EvidenceStrategyTests(unittest.TestCase):
         strategy = generate_local_strategy(text, direction_id='robot_vla')['draftStrategy']
         self.assertIn('π0.5', strategy['preferredSkills'])
 
-    def test_confirming_agent_strategy_does_not_promote_rl_skill_to_title(self):
+    def test_confirming_legacy_strategy_preserves_the_local_weights(self):
         draft = generate_local_strategy(RESUME, direction_id='robot_vla')['draftStrategy']
         draft.update({'source': 'agent', 'confirmed': False})
         config = {'mode': 'agent', 'strategy': draft}
         with patch.object(main, 'get_product_config', return_value=config), \
              patch.object(main, 'save_product_config', side_effect=lambda value, **_: value):
             final = asyncio.run(main.api_confirm_strategy({}))['strategy']
+        self.assertEqual(final['source'], 'manual')
         self.assertNotIn('在线强化学习', final['scoring']['title_medium_keywords'])
         self.assertIn('在线强化学习', final['scoring']['detail_infra_keywords'])
 
@@ -131,6 +105,7 @@ class EvidenceStrategyTests(unittest.TestCase):
             with patch.object(resume_service, 'RESUME_DIR', root), \
                  patch.object(resume_service, 'get_resume_record', return_value=record), \
                  patch.object(resume_service, 'delete_resume_record'):
+                self.assertEqual(resume_service.get_resume_text_local('sample')['text'], 'private resume text')
                 resume_service.delete_resume('sample')
             self.assertFalse(image.exists())
             self.assertFalse(cache.exists())

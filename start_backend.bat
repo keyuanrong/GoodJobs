@@ -1,17 +1,12 @@
 @echo off
 cd /d "%~dp0"
-
-set "PYTHON_EXE=C:\Users\czc\miniconda3\python.exe"
-
-if not exist "%PYTHON_EXE%" (
-    echo Python not found: %PYTHON_EXE%
-    pause
-    exit /b 1
+where py >nul 2>nul
+if %errorlevel%==0 (
+    py -3 launch.py
+) else (
+    python launch.py
 )
-
-echo Starting goodjob backend...
-"%PYTHON_EXE%" main.py
-
-echo.
-echo Backend exited.
-pause
+if errorlevel 1 (
+    echo GoodJobs could not start. Check Python 3.10+ and your network connection.
+    pause
+)

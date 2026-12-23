@@ -1,374 +1,439 @@
-const state = { config: null, resumes: [], questions: [], strategy: null, localDirections: [], uploadQueue: [], uploading: false, activeResumeId: null, agentProvider: 'bailian' };
-const $ = (id) => document.getElementById(id);
-const agentProviderNames = {bailian:'阿里云百炼', deepseek:'DeepSeek'};
-let agentModelTimer;
-let agentModelRequest = 0;
-
-function showModelOptions(models, selected = '') {
-  const list = $('agentModel'); list.replaceChildren();
-  const placeholder = document.createElement('option');
-  placeholder.value = ''; placeholder.textContent = '请选择模型'; list.appendChild(placeholder);
-  models.forEach(item => { const option = document.createElement('option'); option.value = item.id; option.textContent = item.name || item.id; list.appendChild(option); });
-  list.value = models.some(item => item.id === selected) ? selected : '';
-  list.disabled = models.length === 0;
-}
-
-function selectAgentProvider(provider) {
-  clearTimeout(agentModelTimer);
-  agentModelRequest += 1;
-  state.agentProvider = provider;
-  document.querySelectorAll('[data-agent-provider]').forEach(button => {
-    button.setAttribute('aria-pressed', String(button.dataset.agentProvider === provider));
-  });
-  $('agentApiKey').value = '';
-  showModelOptions([]);
-  $('agentModelHint').textContent = `当前服务商：${agentProviderNames[provider]}。输入 API Key 后会自动查询模型。`;
-}
-
+const state = {
+  config: null, draft: null, resumes: [], activeResumeId: null,
+  uploadQueue: [], uploading: false, switches: new Map(), dirty: false,
+  embedded: false, exited: false, scanned: 0, scannedAtSave: 0,
+};
+const $ = id => document.getElementById(id);
 async function api(path, options = {}) {
-  const response = await fetch(path, { headers: { 'Content-Type': 'application/json', ...(options.headers || {}) }, ...options });
-  const contentType = response.headers.get('content-type') || '';
-  const body = contentType.includes('json') ? await response.json() : await response.text();
-  if (!response.ok) throw new Error(body?.detail || body || `请求失败：${response.status}`);
+  const response = await fetch(path, { ...options, headers: { 'Content-Type': 'application/json', ...options.headers } });
+  const body = response.headers.get('content-type')?.includes('json') ? await response.json() : await response.text();
+  if (!response.ok) throw new Error(body?.detail || body || '请求失败，请检查本地服务');
   return body;
 }
 
 function toast(message, error = false) {
-  const el = $('toast'); el.textContent = message; el.className = `toast show${error ? ' error' : ''}`;
-  clearTimeout(toast.timer); toast.timer = setTimeout(() => { el.className = 'toast'; }, 3200);
+  if (state.exited) return;
+  const el = $('toast');
+  el.textContent = message;
+  el.className = `toast show${error ? ' error' : ''}`;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => { el.className = 'toast'; }, 3200);
 }
 
-function lines(value) { return Array.isArray(value) ? value.join('\n') : (value || ''); }
-function weightedLines(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return '';
-  return Object.entries(value).map(([keyword, score]) => `${keyword}:${score}`).join('\n');
-}
-function parseWeightedLines(value) {
-  const result = {};
-  String(value || '').split(/\n|,|，/).map(item => item.trim()).filter(Boolean).forEach(item => {
-    const match = item.match(/^(.*?)[：:]\s*(\d{1,3})$/);
-    if (!match) return;
-    const keyword = match[1].trim(); const score = Math.max(0, Math.min(100, Number(match[2])));
-    if (keyword) result[keyword] = score;
-  });
-  return result;
-}
-function formatResumeAnalysis(profile, draft) {
-  return [
-    '简历摘要',
-    profile?.summary || '暂无摘要',
-    '',
-    '初步岗位搜索词',
-    (draft?.searchKeywords || []).join('、') || '待补充',
-    '',
-    '技能匹配词',
-    (draft?.preferredSkills || []).join('、') || (profile?.skills || []).join('、') || '待补充',
-    '',
-    '请回答下方问题，以确定最终搜索词和排除词。',
-  ].join('\n');
-}
-function strategySummary(s) {
-  if (!s) return '尚未生成策略';
-  return [
-    `搜索关键词：${(s.searchKeywords || []).join('、') || '未设置'}`,
-    `目标岗位：${(s.targetRoles || []).join('、') || '未设置'}`,
-    `优先技能：${(s.preferredSkills || []).join('、') || '未设置'}`,
-    ...(s.ignoredPreferredSkills?.length ? [`未采纳的技能词（简历或所选方向缺少证据）：${s.ignoredPreferredSkills.join('、')}`] : []),
-    `标题词库：${Object.keys(s.scoring?.title_strong_keywords || {}).length} 个`,
-    `JD词库：${Object.keys(s.scoring?.detail_infra_keywords || {}).length} 个`,
-    `标题软扣分词：${Object.keys(s.scoring?.title_penalty_keywords || {}).length} 个`,
-    `JD软扣分词：${Object.keys(s.scoring?.detail_negative_keywords || {}).length} 个`,
-    `自动排除：${(s.excludedKeywords || []).join('、') || '无'}`,
-    `每个搜索词查看数：${s.jobsPerKeyword ?? 20}`,
-    `匹配阈值：${s.threshold ?? 80}`,
-    `投递方式：${s.deliveryMode === 'auto' ? '自动发送' : '筛选不发送'}`,
-  ].join('\n');
+function formMessage(message = '') {
+  $('formMessage').textContent = message;
+  $('formMessage').classList.toggle('hidden', !message);
 }
 
-function renderAgentEditor(s) {
-  if (!s) return;
-  $('agentEditKeywords').value = lines(s.searchKeywords);
-  $('agentEditExcluded').value = lines(s.excludedKeywords);
-  $('agentEditTitlePositive').value = weightedLines(s.scoring?.title_strong_keywords);
-  $('agentEditDetailPositive').value = weightedLines(s.scoring?.detail_infra_keywords);
-  $('agentEditTitlePenalty').value = weightedLines(s.scoring?.title_penalty_keywords);
-  $('agentEditDetailNegative').value = weightedLines(s.scoring?.detail_negative_keywords);
-  $('agentEditCompanies').value = lines(s.companyBlockKeywords);
-  $('agentEditThreshold').value = s.threshold ?? 80;
-  $('agentEditJobsPerKeyword').value = s.jobsPerKeyword ?? 20;
-  $('agentEditDeliveryMode').value = s.deliveryMode === 'auto' ? 'auto' : 'screen_only';
+// 引导仅决定显示哪条提示，不保存策略，也不代替用户在招聘网站启动任务。
+const guideKey = 'goodjobs.guide.v1';
+function showGuide(open, remember = true) {
+  $('guide').classList.toggle('hidden', !open);
+  $('guideToggle').setAttribute('aria-expanded', String(open));
+  $('guideToggle').textContent = open ? '收起引导' : '新手引导';
+  if (remember) {
+    try { window.localStorage.setItem(guideKey, open ? 'open' : 'closed'); } catch { /* 浏览器禁止存储 */ }
+  }
+}
+$('guideToggle').addEventListener('click', () => showGuide($('guideToggle').getAttribute('aria-expanded') !== 'true'));
+$('finishGuide').addEventListener('click', () => { showGuide(false); $('guideToggle').focus(); });
+
+function renderGuide() {
+  if (!state.config) return;
+  const saved = state.config.strategy;
+  const auto = saved.deliveryMode === 'auto';
+  const editing = terms($('manualKeywords').value).length > 0;
+  let step, message, label, href;
+  if (!saved.confirmed || state.dirty) {
+    step = 1;
+    message = $('manualDeliveryMode').value === 'auto'
+      ? '保存后将允许真实发送。初次体验，建议选择「只筛选，不发送」。'
+      : editing ? '核对关键词和投递方式，点击「保存筛选条件」。' : '输入想找的岗位，点击「保存筛选条件」。第一次建议只筛选 3 个岗位。';
+    [label, href] = editing ? ['去保存', '#saveButton'] : ['填写岗位', '#manualKeywords'];
+  } else if (!state.embedded && $('scriptStatus').dataset.status !== 'connected') {
+    step = 2;
+    message = '在当前浏览器安装油猴扩展和统一脚本。已安装的用户可点「刷新检测」。';
+    [label, href] = ['检查脚本', '#scriptSetup'];
+  } else if (state.scanned <= state.scannedAtSave) {
+    step = 3;
+    message = auto
+      ? '已开启自动发送。登录已勾选的平台后，点击「开始」会真实打招呼或投递简历。'
+      : '选择平台并登录，在职位搜索页左下角点「开始」。这次只筛选，不会联系招聘方。';
+    [label, href] = ['选择平台', '#platformList'];
+  } else {
+    step = 4;
+    message = '已有岗位处理记录。查看匹配分数和跳过原因，再调整筛选条件。';
+    [label, href] = ['查看记录 ↗', '/job-report'];
+  }
+  for (let i = 1; i <= 4; i++) {
+    $('step' + i).setAttribute('aria-current', i === step ? 'step' : 'false');
+    $('step' + i).classList.toggle('done', i < step);
+  }
+  if ($('guideStep').textContent !== message) $('guideStep').textContent = message;
+  $('guideAction').textContent = label;
+  $('guideAction').href = href;
+  $('guideAction').target = step === 4 ? '_blank' : '_self';
+  $('finishGuide').classList.toggle('hidden', step !== 4);
 }
 
-function renderAgentDirections(directions, selected) {
-  const select = $('agentDirectionSelect');
-  select.replaceChildren();
-  (directions || []).forEach(direction => {
-    const option = document.createElement('option');
-    option.value = direction.id; option.textContent = direction.name;
-    select.appendChild(option);
-  });
-  select.value = selected || directions?.[0]?.id || '';
-  $('agentDirectionRow').classList.toggle('hidden', !(directions || []).length);
+// 仅在当前页面与油猴脚本握手。检测结果不能用于判断招聘网站登录状态或授权发送。
+const script = {expected: '', installed: '', installing: false, checking: true};
+const validVersion = value => typeof value === 'string' && /^\d{4}-\d{1,2}-\d{1,2}\.\d{1,8}$/.test(value);
+function renderScript() {
+  const {installed, expected, checking} = script;
+  const older = installed && expected && installed.localeCompare(expected, 'en', {numeric:true}) < 0;
+  const connected = installed && expected && !older;
+  const el = $('scriptStatus');
+  el.dataset.status = connected ? 'connected' : older ? 'outdated' : checking ? 'checking' : installed ? 'unknown' : 'missing';
+  el.textContent = {
+    connected:'脚本已连接', outdated:'脚本需要更新', checking:'正在检测脚本…',
+    unknown:'无法核对脚本版本', missing:'未检测到脚本',
+  }[el.dataset.status];
+  el.className = connected ? 'success' : checking ? '' : 'warning';
+  $('scriptVersion').textContent = installed
+    ? `当前浏览器 ${installed}` + (older ? ` · 可更新至 ${expected}` : '')
+    : checking ? '' : '脚本可能未安装、未启用或版本较旧。';
+  $('installHelp').classList.toggle('hidden', !!connected);
+  renderGuide();
+}
+function receiveVersion(event) {
+  let version;
+  try { version = JSON.parse(event.detail)?.version; } catch { return; }
+  if (!validVersion(version)) return;
+  script.installed = version;
+  renderScript();
+}
+async function checkApp() {
+  try {
+    const info = await api('/api/app-info');
+    state.embedded = info.embedded === true;
+    if (validVersion(info.scriptVersion)) script.expected = info.scriptVersion;
+    $('quitApp').classList.toggle('hidden', info.desktop !== true);
+  } catch { /* 版本服务不可用时仍保留筛选设置入口 */ }
+  $('embeddedHelp').classList.toggle('hidden', !state.embedded);
+  for (const id of ['step2', 'scriptSetup', 'browserHelp']) {
+    $(id).classList.toggle('hidden', state.embedded);
+  }
+  if (state.embedded) return;
+  window.addEventListener('goodjobs:ready', receiveVersion);
+  window.dispatchEvent(new Event('goodjobs:check'));
+  renderScript();
+  setTimeout(() => { script.checking = false; renderScript(); }, 1200);
+}
+$('checkScript').addEventListener('click', () => window.location.reload());
+$('installScript').addEventListener('click', () => { script.installing = true; });
+$('quitApp').addEventListener('click', async () => {
+  const warning = '退出后将停止本机服务，请先暂停正在运行的任务。' + (state.dirty ? '未保存的修改将丢失。' : '');
+  if (!window.confirm(warning + '确定退出吗？')) return;
+  $('quitApp').disabled = true;
+  try {
+    const result = await api('/api/quit', {method:'POST', headers:{'X-GoodJobs-Quit':'1'}});
+    if (!result.ok) throw new Error('退出失败');
+    state.exited = true;
+    state.dirty = false;
+    $('consoleMain').classList.add('hidden');
+    $('siteHeader').classList.add('hidden');
+    $('toast').classList.remove('show');
+    $('exitNotice').classList.remove('hidden');
+  } catch {
+    $('quitApp').disabled = false;
+    toast('无法确认退出，请检查 GoodJobs 是否仍在运行。', true);
+  }
+});
+
+const weights = {
+  manualTitlePositive: 'title_strong_keywords',
+  manualDetailPositive: 'detail_infra_keywords',
+  manualTitlePenalty: 'title_penalty_keywords',
+  manualDetailNegative: 'detail_negative_keywords',
+};
+const terms = text => [...new Set(String(text || '').split(/[,，、\n]/).map(term => term.trim()).filter(Boolean))];
+const lines = list => Array.isArray(list) ? list.join('\n') : list || '';
+function readWeights() {
+  const scoring = {...state.draft.scoring};
+  for (const [id, key] of Object.entries(weights)) {
+    const entries = terms($(id).value).map(item => {
+      const match = item.match(/^(.+)[：:]\s*(\d{1,3})$/);
+      if (!match || !match[1].trim() || Number(match[2]) > 100) {
+        $('scoringEditor').open = true;
+        $(id).focus();
+        throw new Error(`「${item}」格式有误，请按“关键词:分数”填写，分数为 0 到 100。`);
+      }
+      return [match[1].trim(), Number(match[2])];
+    });
+    scoring[key] = Object.fromEntries(entries);
+  }
+  // Keep editable weights, and retire entries that came from removed form terms.
+  const original = state.draft;
+  const sync = (key, oldTerms, currentTerms, points) => {
+    const current = scoring[key];
+    const previous = original.scoring?.[key] || {};
+    for (const term of oldTerms || []) {
+      if (!currentTerms.includes(term) && previous[term] === current[term]) delete current[term];
+    }
+    if (points && original.scoring?.title_strong_keywords) {
+      for (const term of currentTerms) {
+        if (!(oldTerms || []).includes(term) && !Object.hasOwn(current, term)) current[term] = points;
+      }
+    }
+  };
+  const keywords = terms($('manualKeywords').value);
+  const skills = terms($('manualSkills').value);
+  const excluded = terms($('manualExcluded').value);
+  sync('title_strong_keywords', original.searchKeywords, keywords, 86);
+  sync('detail_infra_keywords', original.preferredSkills, skills, 10);
+  sync('detail_negative_keywords', original.excludedKeywords, excluded);
+  for (const [key, oldTerms, currentTerms] of [
+    ['title_block_keywords', original.excludedKeywords, excluded],
+    ['detail_support_keywords', original.preferredSkills, skills],
+  ]) {
+    scoring[key] = {...scoring[key]};
+    sync(key, oldTerms, currentTerms);
+  }
+  return scoring;
 }
 
-function renderMode() {
-  const enabled = $('agentToggle').checked;
-  $('manualForm').classList.toggle('hidden', enabled);
-  $('agentPanel').classList.toggle('hidden', !enabled);
-  $('agentIdentity').classList.toggle('hidden', !enabled);
-  $('strategyTitle').textContent = enabled ? 'Agent 辅助模式' : '手动规则模式';
-  $('modeDescription').textContent = enabled
-    ? '简历词表在本机生成；Agent 只复核边界岗位，图片简历需先由模型转录。'
-    : '完全使用本地规则，不调用模型，也不会把简历发送给第三方。';
+function showMode() {
+  const automatic = $('manualDeliveryMode').value === 'auto';
+  $('autoSettings').classList.toggle('hidden', !automatic);
+  $('saveButton').textContent = automatic ? '保存并开启自动发送' : '保存筛选条件';
 }
 
-function renderConfig() {
-  const c = state.config; const s = c.strategy || {}; const a = c.agent || {};
-  selectAgentProvider(a.provider === 'deepseek' ? 'deepseek' : 'bailian');
-  $('agentToggle').checked = c.mode === 'agent' && !!a.enabled;
-  if (a.hasApiKey && a.model) showModelOptions([{id:a.model, name:a.model}], a.model);
-  $('providerLabel').textContent = a.providerName || '阿里云百炼';
-  $('modelLabel').textContent = a.hasApiKey && a.model ? a.model : '待选择';
-  $('keyLabel').textContent = a.hasApiKey ? '已配置' : '未配置';
+function showSavedMode() {
+  const s = state.config.strategy;
+  const auto = s.confirmed && s.deliveryMode === 'auto';
+  $('saveState').textContent = !s.confirmed ? '等待保存条件' : auto ? '当前允许自动发送' : '当前只筛选，不发送';
+  $('saveState').className = auto ? 'pill warning' : 'pill';
+}
+
+function markDirty() {
+  state.dirty = true;
+  $('strategyStatus').textContent = '未保存';
+  $('strategyStatus').className = 'pill warning';
+  formMessage();
+  renderGuide();
+}
+
+function renderConfig(s) {
+  state.draft = s;
   $('manualKeywords').value = lines(s.searchKeywords);
   $('manualExcluded').value = lines(s.excludedKeywords);
   $('manualSkills').value = lines(s.preferredSkills);
-  $('manualTitlePositive').value = weightedLines(s.scoring?.title_strong_keywords);
-  $('manualDetailPositive').value = weightedLines(s.scoring?.detail_infra_keywords);
-  $('manualTitlePenalty').value = weightedLines(s.scoring?.title_penalty_keywords);
-  $('manualDetailNegative').value = weightedLines(s.scoring?.detail_negative_keywords);
   $('manualCompanies').value = lines(s.companyBlockKeywords);
-  $('manualThreshold').value = s.threshold ?? 80; $('thresholdOutput').textContent = s.threshold ?? 80;
-  $('manualJobsPerKeyword').value = s.jobsPerKeyword ?? 20;
+  for (const [id, key] of Object.entries(weights)) {
+    $(id).value = Object.entries(s.scoring?.[key] || {}).map(([term, score]) => `${term}:${score}`).join('\n');
+  }
+  $('manualThreshold').value = s.threshold ?? 80;
+  $('thresholdOutput').textContent = s.threshold ?? 80;
+  $('manualJobsPerKeyword').value = s.jobsPerKeyword ?? 3;
   $('manualDeliveryMode').value = s.deliveryMode === 'auto' ? 'auto' : 'screen_only';
-  $('strategyStatus').textContent = s.confirmed ? '已确认' : '未确认';
-  $('strategyStatus').className = `pill ${s.confirmed ? 'success' : 'warning'}`;
-  renderMode();
+  $('strategyStatus').textContent = s.confirmed ? '已保存' : '未保存';
+  $('strategyStatus').className = s.confirmed ? 'pill success' : 'pill';
+  showMode();
+  showSavedMode();
+  renderGuide();
 }
 
 async function loadDashboard() {
   const d = await api('/api/dashboard');
-  ['Scanned','Recommended','Greeted','Review','Blocked','Failed'].forEach(key => {
-    $(`metric${key}`).textContent = d[key.toLowerCase()] || 0;
-  });
+  state.scanned = d.scanned ?? 0;
+  renderGuide();
+  for (const key of ['Scanned','Scored','Recommended','Greetings','Applied']) {
+    $(`metric${key}`).textContent = d[key.toLowerCase()] ?? 0;
+  }
+  const notice = $('incompleteNotice');
+  const notes = [];
+  if (d.unconfirmed) notes.push(`${d.unconfirmed} 次投递待核对，请先查看招聘网站的投递记录，避免重复申请。`);
+  if (d.incomplete) notes.push(`${d.incomplete} 个岗位未能核实详情，已跳过。可在处理记录中查看原因。`);
+  notice.classList.toggle('hidden', !notes.length);
+  notice.textContent = notes.join(' ');
 }
 
-async function loadPlatforms() {
-  const platforms = await api('/api/platforms'); const box = $('platformList'); box.innerHTML = '';
-  platforms.forEach(p => {
-    const item = document.createElement('div'); item.className = 'platform-item';
-    const head = document.createElement('div'); head.className = 'platform-head';
-    const name = document.createElement('strong'); name.textContent = p.name;
-    const status = document.createElement('span'); status.className = `pill ${p.implemented ? 'success' : 'muted'}`;
-    status.innerHTML = `<i class="status-dot ${p.status}"></i>${p.implemented ? '已接入' : '待校准'}`;
-    const control = document.createElement('label'); control.className = 'platform-enable';
-    const checkbox = document.createElement('input'); checkbox.type = 'checkbox'; checkbox.checked = !!p.enabled;
-    const controlText = document.createElement('span'); controlText.textContent = p.enabled ? '已启用' : '未启用';
-    control.append(checkbox, controlText); head.append(name, status, control);
-    const note = document.createElement('p'); note.textContent = p.note;
-    item.append(head, note);
-    checkbox.addEventListener('change', async () => {
-      const enabled = checkbox.checked;
-      checkbox.disabled = true;
-      try {
-        state.config = await api('/api/product-config', {
-          method:'PUT', body:JSON.stringify({platforms:{[p.id]:{enabled}}}),
-        });
-        controlText.textContent = enabled ? '已启用' : '未启用';
-        toast(`${p.name}已${enabled ? '启用' : '关闭'}`);
-      } catch (error) {
-        checkbox.checked = !enabled;
-        toast(error.message || '平台设置保存失败');
-      } finally {
-        checkbox.disabled = false;
-      }
-    });
-    box.appendChild(item);
-  });
+function renderPlatforms(platforms) {
+  for (const p of platforms) {
+    const link = document.createElement('a');
+    link.className = 'platform-item';
+    link.href = p.homeUrl;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    const icon = document.createElement('span');
+    icon.className = `platform-icon ${p.id}`;
+    icon.textContent = {boss: 'B', zhaopin: '智', job51: '51'}[p.id];
+    icon.setAttribute('aria-hidden', 'true');
+    const text = document.createElement('div');
+    const name = document.createElement('strong');
+    name.textContent = p.name;
+    const note = document.createElement('small');
+    note.textContent = p.note;
+    text.append(name, note);
+    link.append(icon, text);
+    $('platformList').appendChild(link);
+
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = p.enabled;
+    state.switches.set(p.id, checkbox);
+    const label = document.createElement('label');
+    label.append(checkbox, p.name);
+    $('autoPlatforms').appendChild(label);
+  }
 }
 
 function renderResumes() {
-  const list = $('resumeList'); const select = $('resumeSelect'); const localSelect = $('localResumeSelect');
-  list.innerHTML = ''; select.innerHTML = '<option value="">请选择简历</option>'; localSelect.innerHTML = '<option value="">请选择已上传简历</option>';
-  if (!state.resumes.length) list.innerHTML = '<p class="empty">还没有上传简历</p>';
+  const list = $('resumeList');
+  list.innerHTML = '';
+  $('buildLocalStrategyButton').classList.toggle('hidden', !state.activeResumeId);
   state.resumes.forEach(r => {
-    const item = document.createElement('div'); item.className = `resume-item${state.activeResumeId === r.id ? ' selected' : ''}`; item.dataset.resumeId = r.id;
-    const radio = document.createElement('input'); radio.type = 'radio'; radio.name = 'activeResume'; radio.className = 'resume-select-dot'; radio.checked = state.activeResumeId === r.id;
-    const meta = document.createElement('div'); meta.className = 'resume-meta';
-    const name = document.createElement('strong'); name.textContent = r.name;
-    const detail = document.createElement('p'); detail.textContent = `${(r.size / 1024).toFixed(1)} KB · ${r.createdAt}`;
-    const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'resume-remove'; remove.textContent = '移除'; remove.setAttribute('aria-label', `移除 ${r.name}`);
-    meta.append(name, detail); item.append(radio, meta, remove); list.appendChild(item);
-    const choose = () => selectResume(r.id);
-    item.addEventListener('click', event => { if (!event.target.closest('.resume-remove')) choose(); });
+    const item = document.createElement('div');
+    item.className = `resume-item${state.activeResumeId === r.id ? ' selected' : ''}`;
+    item.dataset.resumeId = r.id;
+    const radio = document.createElement('input');
+    radio.type = 'radio';
+    radio.name = 'activeResume';
+    radio.checked = state.activeResumeId === r.id;
+    radio.setAttribute('aria-label', r.name);
+    const meta = document.createElement('div');
+    meta.className = 'resume-meta';
+    const name = document.createElement('strong');
+    name.textContent = r.name;
+    const detail = document.createElement('p');
+    detail.textContent = `${(r.size / 1024).toFixed(1)} KB · ${r.createdAt.split('T')[0]}`;
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'resume-remove';
+    remove.textContent = '移除';
+    remove.setAttribute('aria-label', `移除 ${r.name}`);
+    meta.append(name, detail);
+    item.append(radio, meta, remove);
+    list.appendChild(item);
+    item.addEventListener('click', () => selectResume(r.id));
+    radio.addEventListener('change', () => selectResume(r.id));
     remove.addEventListener('click', async event => { event.stopPropagation(); await removeResume(r); });
-    const option = document.createElement('option'); option.value = r.id; option.textContent = r.name; select.appendChild(option);
-    localSelect.appendChild(option.cloneNode(true));
   });
-  const selected = state.activeResumeId || state.config?.strategy?.resumeId;
-  if (selected) { select.value = selected; localSelect.value = selected; }
 }
 
 function selectResume(resumeId) {
+  if (state.activeResumeId === resumeId) return;
   state.activeResumeId = resumeId;
-  ['resumeSelect','localResumeSelect'].forEach(id => { if ($(id)) $(id).value = resumeId || ''; });
-  document.querySelectorAll('.resume-item').forEach(item => {
-    const selected = item.dataset.resumeId === resumeId; item.classList.toggle('selected', selected);
-    const radio = item.querySelector('.resume-select-dot'); if (radio) radio.checked = selected;
-  });
-  const strategyResumeId = state.config?.strategy?.resumeId;
-  if (resumeId && strategyResumeId && resumeId !== strategyResumeId) {
-    const current = state.resumes.find(item => item.id === resumeId);
-    const box = $('localStrategyResult'); box.classList.remove('hidden');
-    box.textContent = `已选择“${current?.name || '新简历'}”。当前页面中的策略来自另一份简历，请先点击“本地分析并生成”，选择目标方向后再保存。`;
-    $('localDirectionControls').classList.add('hidden');
-  }
+  $('localStrategyResult').classList.add('hidden');
+  $('localDirectionControls').classList.add('hidden');
+  renderResumes();
 }
 
 async function removeResume(record) {
   if (!window.confirm(`确定移除“${record.name}”吗？`)) return;
   try {
     await api(`/api/resumes/${encodeURIComponent(record.id)}`, {method:'DELETE'});
-    if (state.activeResumeId === record.id) state.activeResumeId = null;
     [state.config, state.resumes] = await Promise.all([api('/api/product-config'), api('/api/resumes')]);
-    renderConfig(); renderResumes(); toast('已移除这份简历');
+    if (state.activeResumeId === record.id) selectResume(state.resumes.at(-1)?.id || null);
+    if (state.draft.resumeId === record.id) {
+      state.draft = {...state.draft, resumeId: null};
+      $('manualDeliveryMode').value = 'screen_only';
+      showMode();
+      markDirty();
+    }
+    showSavedMode();
+    renderResumes();
+    toast('已移除这份简历');
   } catch (e) { toast(e.message, true); }
 }
 
 async function loadAll() {
-  [state.config, state.resumes] = await Promise.all([api('/api/product-config'), api('/api/resumes')]);
-  state.activeResumeId = state.config?.strategy?.resumeId || state.resumes.at(-1)?.id || null;
-  renderConfig(); renderResumes(); await Promise.all([loadDashboard(), loadPlatforms()]);
+  // 等运行模式确定后再展示引导，避免内置窗口短暂出现浏览器安装步骤。
+  const [, config, resumes, platforms] = await Promise.all([
+    checkApp(), api('/api/product-config'), api('/api/resumes'), api('/api/platforms'),
+  ]);
+  state.config = config;
+  let preference;
+  try { preference = window.localStorage.getItem(guideKey); } catch { /* 浏览器禁止存储 */ }
+  showGuide(preference ? preference === 'open' : !config.strategy.confirmed, !preference);
+  $('guideToggle').disabled = false;
+  state.resumes = resumes;
+  state.activeResumeId = resumes.find(r => r.id === config.strategy?.resumeId)?.id || resumes.at(-1)?.id || null;
+  renderConfig(config.strategy);
+  renderResumes();
+  renderPlatforms(platforms);
+  $('saveButton').disabled = false;
+  await loadDashboard().catch(() => toast('进度读取失败，仍可保存筛选条件', true));
 }
 
-async function applyLocalGenerationResult(result) {
-  state.localDirections = result.candidateDirections || [];
-  if (result.draftStrategy) {
-    state.config = await api('/api/product-config');
-    renderConfig(); renderResumes();
-  }
-  const directionControls = $('localDirectionControls'); const directionSelect = $('localDirectionSelect');
-  directionSelect.innerHTML = '';
-  state.localDirections.forEach(direction => {
-    const option = document.createElement('option'); option.value = direction.id;
-    option.textContent = `${direction.name}（依据：${(direction.evidence || []).slice(0, 4).join('、') || '模板匹配'}）`;
-    directionSelect.appendChild(option);
-  });
-  if (result.selectedDirectionId || result.recommendedDirectionId) directionSelect.value = result.selectedDirectionId || result.recommendedDirectionId;
-  directionControls.classList.toggle('hidden', !state.localDirections.length);
-  const box = $('localStrategyResult'); box.classList.remove('hidden');
-  const candidates = state.localDirections.map(direction => `• ${direction.name}：${(direction.evidence || []).join('、') || '模板匹配'}`).join('\n');
-  const strategyText = result.draftStrategy ? `\n\n${strategySummary(result.draftStrategy)}` : '';
-  box.textContent = `${result.profile?.summary || '本地分析完成'}\n\n${candidates}${strategyText}\n\n${(result.warnings || []).join('\n')}`;
-}
-
-$('thresholdOutput').textContent = $('manualThreshold').value;
 $('manualThreshold').addEventListener('input', e => $('thresholdOutput').textContent = e.target.value);
-$('agentToggle').addEventListener('change', async () => {
-  const enabled = $('agentToggle').checked;
-  state.config = await api('/api/product-config', { method:'PUT', body:JSON.stringify({ mode:enabled?'agent':'manual', agent:{enabled} }) });
-  renderConfig(); toast(enabled ? 'Agent 模式已开启，请配置密钥并分析简历' : '已切换到手动规则模式');
-});
-
-$('manualForm').addEventListener('submit', async e => {
-  e.preventDefault();
-  const chosenResumeId = state.activeResumeId || state.config?.strategy?.resumeId || null;
-  const strategyResumeId = state.config?.strategy?.resumeId || null;
-  if (chosenResumeId && strategyResumeId && chosenResumeId !== strategyResumeId) {
-    return toast('这份简历还没有生成对应词库，请先完成本地分析并选择目标方向', true);
+$('manualDeliveryMode').addEventListener('change', showMode);
+$('manualForm').addEventListener('input', markDirty);
+$('manualForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (!state.draft || $('saveButton').disabled) return;
+  const keywords = terms($('manualKeywords').value);
+  if (!keywords.length) return formMessage('请至少填写一个搜索关键词。');
+  const deliveryMode = $('manualDeliveryMode').value;
+  const platforms = Object.fromEntries([...state.switches].map(([id, el]) => [id, {enabled: el.checked}]));
+  if (deliveryMode === 'auto' && !Object.values(platforms).some(p => p.enabled)) {
+    return formMessage('请勾选允许自动发送的平台，或选择只筛选。');
   }
-  const currentScoring = state.config?.strategy?.scoring || {};
-  const payload = {
-    searchKeywords:$('manualKeywords').value, excludedKeywords:$('manualExcluded').value,
-    companyBlockKeywords:$('manualCompanies').value,
-    threshold:Number($('manualThreshold').value), jobsPerKeyword:Number($('manualJobsPerKeyword').value),
-    deliveryMode:$('manualDeliveryMode').value,
-    resumeId:chosenResumeId,
-    targetRoles:$('manualKeywords').value, preferredSkills:$('manualSkills').value,
-    scoring:{
-      ...currentScoring,
-      title_strong_keywords:parseWeightedLines($('manualTitlePositive').value),
-      detail_infra_keywords:parseWeightedLines($('manualDetailPositive').value),
-      title_penalty_keywords:parseWeightedLines($('manualTitlePenalty').value),
-      detail_negative_keywords:parseWeightedLines($('manualDetailNegative').value),
-    },
-  };
-  state.config = await api('/api/strategy/manual', {method:'POST', body:JSON.stringify(payload)});
-  renderConfig(); toast('手动策略已保存并启用');
+  try {
+    const payload = {
+      searchKeywords: keywords, targetRoles: keywords, excludedKeywords: terms($('manualExcluded').value),
+      companyBlockKeywords: terms($('manualCompanies').value), preferredSkills: terms($('manualSkills').value),
+      threshold: Number($('manualThreshold').value), jobsPerKeyword: Number($('manualJobsPerKeyword').value),
+      deliveryMode, platforms, resumeId: state.draft.resumeId || null, scoring: readWeights(),
+    };
+    $('saveButton').disabled = true;
+    const config = await api('/api/strategy/manual', {method:'POST', body:JSON.stringify(payload)});
+    state.config = config;
+    state.scannedAtSave = state.scanned;
+    state.dirty = false;
+    renderConfig(config.strategy);
+    formMessage();
+    toast(state.embedded || $('scriptStatus').dataset.status === 'connected'
+      ? '已保存，请到招聘平台点击「开始」' : '已保存，请检查当前浏览器的脚本');
+  } catch (e) { formMessage(e.message); }
+  finally { $('saveButton').disabled = false; }
 });
 
-$('buildLocalStrategyButton').addEventListener('click', async () => {
-  const resumeId = $('localResumeSelect').value;
+async function analyzeResume(build) {
+  const resumeId = state.activeResumeId;
   if (!resumeId) return toast('请先选择一份已上传简历', true);
-  const button = $('buildLocalStrategyButton'); button.disabled = true; button.textContent = '本地分析中…';
+  const button = $(build ? 'rebuildLocalStrategyButton' : 'buildLocalStrategyButton');
+  const label = button.textContent;
+  button.disabled = true;
+  button.textContent = '正在分析…';
   try {
-    const result = await api('/api/local/analyze-resume', {method:'POST', body:JSON.stringify({resumeId})});
-    await applyLocalGenerationResult(result);
-    toast('已识别候选方向，请确认方向后检查词库');
-  } catch (e) { toast(e.message, true); }
-  finally { button.disabled = false; button.textContent = '分析这份简历'; }
-});
-
-$('rebuildLocalStrategyButton').addEventListener('click', async () => {
-  const resumeId = $('localResumeSelect').value; const directionId = $('localDirectionSelect').value;
-  if (!resumeId || !directionId) return toast('请先选择简历和目标方向', true);
-  const button = $('rebuildLocalStrategyButton'); button.disabled = true; button.textContent = '正在重建…';
-  try {
-    const result = await api('/api/local/build-strategy', {method:'POST', body:JSON.stringify({
-      resumeId, directionId, excludedKeywords:$('manualExcluded').value,
-    })});
-    await applyLocalGenerationResult(result);
-    toast('已按你选择的方向重建专用词库');
-  } catch (e) { toast(e.message, true); }
-  finally { button.disabled = false; button.textContent = '按这个方向重建词库'; }
-});
-
-document.querySelectorAll('[data-agent-provider]').forEach(button => button.addEventListener('click', () => selectAgentProvider(button.dataset.agentProvider)));
-
-async function loadAgentModels() {
-  const button = $('loadAgentModelsButton'); button.disabled = true;
-  const provider = state.agentProvider;
-  const apiKey = $('agentApiKey').value.trim();
-  const requestId = ++agentModelRequest;
-  const selected = $('agentModel').value;
-  $('agentModelHint').textContent = '正在查询可用模型…';
-  try {
-    const result = await api('/api/agent/models', {method:'POST', body:JSON.stringify({provider, apiKey})});
-    if (requestId !== agentModelRequest) return;
-    showModelOptions(result.models, selected);
-    $('agentModelHint').textContent = `已查到 ${result.models.length} 个模型，请从上方选择一个。`;
-  } catch (e) {
-    if (requestId === agentModelRequest) {
-      $('agentModelHint').textContent = `查询失败：${e.message}`;
-      toast(e.message, true);
+    const result = build
+      ? await api('/api/local/build-strategy', {method:'POST', body:JSON.stringify({
+          resumeId, directionId:$('localDirectionSelect').value, previewOnly:true,
+          excludedKeywords:terms($('manualExcluded').value),
+        })})
+      : await api('/api/local/analyze-resume', {method:'POST', body:JSON.stringify({resumeId})});
+    if (state.activeResumeId !== resumeId) return;
+    if (result.draftStrategy) {
+      renderConfig({...result.draftStrategy, companyBlockKeywords: terms($('manualCompanies').value),
+        jobsPerKeyword:$('manualJobsPerKeyword').value, threshold:$('manualThreshold').value});
+      markDirty();
+      $('resumeDetails').open = false;
+      toast('已填入关键词和评分规则，核对后请保存。');
+      return;
     }
-  } finally { button.disabled = false; }
+    const directions = result.candidateDirections || [];
+    const select = $('localDirectionSelect');
+    select.innerHTML = '';
+    directions.forEach(direction => {
+      const option = document.createElement('option');
+      option.value = direction.id;
+      option.textContent = direction.name;
+      select.appendChild(option);
+    });
+    select.value = result.recommendedDirectionId || directions[0]?.id || '';
+    $('localDirectionControls').classList.toggle('hidden', !directions.length);
+    $('localStrategyResult').classList.remove('hidden');
+    $('localStrategyResult').textContent = directions.length
+      ? '选好目标方向后填入表单，保存前不会改变当前规则。'
+      : '暂时无法识别目标方向，请直接填写搜索关键词。';
+  } catch (e) { toast(e.message, true); }
+  finally { button.disabled = false; button.textContent = label; }
 }
 
-$('agentApiKey').addEventListener('input', () => {
-  clearTimeout(agentModelTimer);
-  agentModelRequest += 1;
-  showModelOptions([]);
-  if (!$('agentApiKey').value.trim()) {
-    $('agentModelHint').textContent = '输入 API Key 后会自动查询模型。';
-    return;
-  }
-  agentModelTimer = setTimeout(loadAgentModels, 650);
-});
-
-$('loadAgentModelsButton').addEventListener('click', loadAgentModels);
-
-$('saveAgentButton').addEventListener('click', async () => {
-  const apiKey = $('agentApiKey').value.trim();
-  const model = $('agentModel').value.trim();
-  if (!model) return toast('请先从模型列表选择一个模型', true);
-  const agent = {enabled:true, provider:state.agentProvider, model};
-  if (apiKey) agent.apiKey = apiKey;
-  try {
-    state.config = await api('/api/product-config', {method:'PUT', body:JSON.stringify({mode:'agent', agent})});
-    $('agentApiKey').value = ''; renderConfig(); toast('Agent 设置已保存到系统密钥库');
-  } catch (e) { toast(e.message, true); }
-});
+$('buildLocalStrategyButton').addEventListener('click', () => analyzeResume(false));
+$('rebuildLocalStrategyButton').addEventListener('click', () => analyzeResume(true));
 
 function renderUploadQueue() {
   const box = $('uploadQueue'); box.innerHTML = ''; box.classList.toggle('hidden', !state.uploadQueue.length);
@@ -439,7 +504,8 @@ async function processUploadQueue() {
     while ((item = state.uploadQueue.find(entry => entry.status === 'queued'))) {
       try {
         const record = await uploadQueuedFile(item);
-        state.resumes = await api('/api/resumes'); state.activeResumeId = record.id; renderResumes(); selectResume(record.id);
+        state.resumes = await api('/api/resumes');
+        selectResume(record.id);
         toast(`“${record.name}”已保存到本机`);
         dismissUploadItem(item.id, 900);
       } catch (e) {
@@ -451,7 +517,7 @@ async function processUploadQueue() {
 }
 
 function queueResumeFiles(fileList) {
-  const allowed = /\.(pdf|docx|txt|md|png|jpe?g|webp)$/i;
+  const allowed = /\.(pdf|docx|txt|md)$/i;
   Array.from(fileList || []).forEach(file => {
     if (!allowed.test(file.name)) { toast(`${file.name}：文件格式不支持`, true); return; }
     if (file.size > 12 * 1024 * 1024) { toast(`${file.name}：不能超过 12MB`, true); return; }
@@ -468,54 +534,27 @@ resumeFile.addEventListener('change', () => { queueResumeFiles(resumeFile.files)
 ['dragleave','drop'].forEach(name => dropzone.addEventListener(name, event => { event.preventDefault(); dropzone.classList.remove('dragover'); }));
 dropzone.addEventListener('drop', event => queueResumeFiles(event.dataTransfer.files));
 
-$('analyzeResumeButton').addEventListener('click', async () => {
-  const resumeId = $('resumeSelect').value; if (!resumeId) return toast('请先选择一份简历', true);
-  $('analyzeResumeButton').disabled = true; $('analyzeResumeButton').textContent = '简历分析中…';
-  try {
-    const result = await api('/api/agent/analyze-resume', {method:'POST', body:JSON.stringify({resumeId})});
-    state.questions = result.questions || []; state.strategy = result.draftStrategy;
-    renderAgentDirections(result.candidateDirections, result.recommendedDirectionId);
-    $('profileResult').classList.remove('hidden'); $('profileResult').textContent = formatResumeAnalysis(result.profile, result.draftStrategy);
-    const list = $('questionsList'); list.innerHTML = '';
-    state.questions.forEach((q,i) => {
-      const row=document.createElement('label'); row.className='question';
-      const label=document.createElement('span'); const input=document.createElement('input');
-      const questionText=typeof q==='string'?q:(q.question||q.text||`问题 ${i+1}`);
-      label.textContent=`${i+1}. ${questionText}`; input.dataset.question=String(i); input.placeholder='请输入你的回答';
-      row.append(label,input); list.appendChild(row);
-    });
-    $('questionsBlock').classList.remove('hidden'); $('agentStrategyBlock').classList.add('hidden'); toast('简历分析完成');
-  } catch (e) { toast(e.message, true); }
-  finally { $('analyzeResumeButton').disabled=false; $('analyzeResumeButton').textContent='开始分析'; }
+window.addEventListener('beforeunload', event => {
+  if (!state.dirty) return;
+  event.preventDefault();
+  event.returnValue = true;
 });
-
-$('buildStrategyButton').addEventListener('click', async () => {
-  const answers = {}; document.querySelectorAll('[data-question]').forEach((input,i)=>{ const q=state.questions[i]; const key=typeof q==='string'?q:(q.id||q.question||`q${i+1}`); answers[key]=input.value; });
-  $('buildStrategyButton').disabled=true; $('buildStrategyButton').textContent='生成中…';
-  try { state.strategy=await api('/api/agent/build-strategy',{method:'POST',body:JSON.stringify({answers,directionId:$('agentDirectionSelect').value})}); $('agentStrategyResult').textContent=strategySummary(state.strategy); renderAgentEditor(state.strategy); $('agentStrategyBlock').classList.remove('hidden'); toast('最终策略已生成，请确认或修改'); }
-  catch(e){ toast(e.message,true); }
-  finally { $('buildStrategyButton').disabled=false; $('buildStrategyButton').textContent='生成最终策略'; }
-});
-
-$('confirmStrategyButton').addEventListener('click', async () => {
-  const jobsPerKeyword = Number($('agentEditJobsPerKeyword').value);
-  if (!Number.isInteger(jobsPerKeyword) || jobsPerKeyword < 1 || jobsPerKeyword > 1000) {
-    return toast('每个搜索词查看数请输入 1 到 1000 的整数', true);
+window.addEventListener('focus', () => {
+  if (state.exited) return;
+  // 新脚本需重载后才会注入。编辑或上传过程中不自动刷新。
+  if (script.installing) {
+    script.installing = false;
+    if (state.config && !state.dirty && !state.uploading && !$('resumeDetails').open) {
+      window.location.reload();
+      return;
+    }
   }
-  const edits = {
-    searchKeywords:$('agentEditKeywords').value, excludedKeywords:$('agentEditExcluded').value,
-    companyBlockKeywords:$('agentEditCompanies').value, threshold:Number($('agentEditThreshold').value),
-    jobsPerKeyword,
-    deliveryMode:$('agentEditDeliveryMode').value,
-    scoring:{
-      ...(state.strategy?.scoring || state.config?.strategy?.scoring || {}),
-      title_strong_keywords:parseWeightedLines($('agentEditTitlePositive').value),
-      detail_infra_keywords:parseWeightedLines($('agentEditDetailPositive').value),
-      title_penalty_keywords:parseWeightedLines($('agentEditTitlePenalty').value),
-      detail_negative_keywords:parseWeightedLines($('agentEditDetailNegative').value),
-    },
-  };
-  state.config=await api('/api/strategy/confirm',{method:'POST',body:JSON.stringify(edits)}); renderConfig(); toast('Agent 策略已确认并启用');
+  if (state.config && !state.embedded) window.dispatchEvent(new Event('goodjobs:check'));
+  if (state.config) loadDashboard().catch(() => toast('进度刷新失败，请检查本地服务', true));
 });
-
-loadAll().catch(e => toast(e.message, true));
+loadAll().catch(error => {
+  formMessage('无法读取本地数据，请确认服务已启动后刷新。');
+  $('saveState').textContent = '连接失败';
+  $('saveState').className = 'pill warning';
+  toast(error.message, true);
+});

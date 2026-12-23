@@ -4,7 +4,7 @@ from __future__ import annotations
 PLATFORMS = {
     "boss": {
         "id": "boss",
-        "name": "Boss 直聘",
+        "name": "BOSS 直聘",
         "status": "available",
         "implemented": True,
         "homeUrl": "https://www.zhipin.com/web/geek/job",
@@ -22,16 +22,16 @@ PLATFORMS = {
             "pdfResume": False,
             "imageMessage": False,
             "platformResume": False,
-            "messagePolling": True,
+            "messagePolling": False,
         },
-        "note": "已接入现有 Tampermonkey 执行器；产品只筛选并发送首次招呼，不处理回复或自动发送简历。",
+        "note": "自动发送时只打一次招呼。",
     },
     "zhaopin": {
         "id": "zhaopin",
         "name": "智联招聘",
         "status": "available",
         "implemented": True,
-        "manualConfirmationRequired": True,
+        "manualConfirmationRequired": False,
         "homeUrl": "https://www.zhaopin.com/",
         "requiredJobFields": ["title", "company", "detail"],
         "companyExtraction": {
@@ -61,7 +61,7 @@ PLATFORMS = {
             "platformResume": True,
             "messagePolling": False,
         },
-        "note": "搜索、公司、详情已完成真实页面校准；自动模式只点击立即投递，由智联发送默认招呼语和当前平台简历。产品不处理后续回复，也不额外上传或追发简历。",
+        "note": "自动投递使用智联简历和默认招呼。",
     },
     "job51": {
         "id": "job51",
@@ -89,7 +89,7 @@ PLATFORMS = {
             "platformResume": True,
             "messagePolling": False,
         },
-        "note": "搜索、公司、岗位 ID 和完整 JD 使用浏览器登录态接口；自动模式点击岗位卡片的投递按钮并使用前程无忧平台简历，不额外发送招呼语或附件。",
+        "note": "自动投递使用平台简历。校招需手动申请。",
     },
 }
 

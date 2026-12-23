@@ -13,3 +13,8 @@ job_actions.jsonl
 goodjobs.zip
 PROJECT_MEMORY.md
 data/
+
+.venv/
+build/
+dist/
+.DS_Store

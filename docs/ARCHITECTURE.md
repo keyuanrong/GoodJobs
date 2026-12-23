@@ -1,123 +1,34 @@
-# 平台适配设计
+# 平台适配与本地评分
 
-## 目标
+## 运行路径
 
-Agent 和手动模式只负责生成统一求职策略。招聘平台差异只存在于适配器层，任务调度和评分逻辑不依赖 Boss、智联或前程无忧的具体 DOM。
+1. `static/` 控制台将关键词、筛选规则和平台授权一起提交给 `POST /api/strategy/manual`。简历分析使用 `resume_service.py` 和 `local_strategy_service.py`。控制台传入 `previewOnly: true`，预览不覆盖当前生效配置。
+2. `product_store.py` 在 `data/` 保存本地配置。只使用已确认并且包含关键词的策略。未确认时 `GET /client-config` 返回空关键词和只筛选模式。
+3. `web_script.js` 负责 BOSS 直聘。`multi_platform_test.user.js` 负责智联与前程无忧。`build_unified_userscript.py` 将两者合并为统一脚本。桌面版在打包时将脚本内置到招聘窗口，源码版由本地 `GET /goodjobs.user.js` 提供给油猴安装。
+4. 浏览器按域名选择适配器，拉取当前策略与版本。三平台从职位页读取 `platform`、`title`、`company`、`salary` 和 `detail`。智联与前程无忧同时核对 `externalId`、`url` 和 `detailSource`。详情缺失时写入动作日志并跳过。
+5. `POST /get-job-score` 调用 `core.py` 在本机评分。`delivery_policy.py` 对评分和 `POST /api/execution/plan` 使用同一套拦截规则。浏览器执行前再次核对任务、规则版本、平台开关、当前岗位与执行计划。修改策略后需要重新开始。
+6. 评分和动作日志通过 `decisionId` 关联。没有评分的详情失败单独列入报告。仪表盘的「已查看」包括没有完成评分的岗位。「打招呼」和「已投递」分开计数，待核对的投递会保留七天去重记录。
 
-## 统一数据
+## 一体化桌面版
 
-岗位至少转换为：
+- `build_macos.py` 通过 PyInstaller 打包本地服务，`build_windows.py` 随包提供嵌入式 Python 和依赖。二者共用 `build_electron.py` 校验 Electron 归档，并将统一脚本写入构建目录中的 `preload.cjs`。应用内无需安装油猴。构建命令见[开发打包](../readme.md#开发打包)。
+- `shell/main.cjs` 作为 Electron 主进程启动 `desktop.py` 子进程。服务绑定 `127.0.0.1` 的系统分配端口，通过标准输出管道返回地址和本次启动的随机凭证。服务校验 `Host` 与 `X-GoodJobs-Session`。控制台使用独立的内存分区，主进程只为其同源请求附加凭证。`GET /api/app-info` 返回 `embedded: true` 时，控制台跳过脚本安装和检测，显示三步引导。
+- `shell/sites.cjs` 限定各平台窗口的导航范围。招聘窗口使用独立的持久分区 `persist:boss`、`persist:zhaopin`、`persist:job51`，与日常浏览器分开登录。`app_paths.py` 分离程序资源和个人数据。桌面服务在导入业务模块前切换至用户的 GoodJobs 目录，内置浏览器数据保存在其 `Browser/` 子目录。
+- `shell/preload.cjs` 在受支持的顶层页面中以沙箱和上下文隔离方式运行适配器，为其提供所需的 `GM_*` 接口。`shell/bridge.cjs` 核验发起请求的主框架、站点、方法、路径与平台。主进程只转发读取策略、读取去重控制、岗位评分、执行计划和动作日志请求。招聘页面无法通过该接口修改策略或读取简历。
+- 任务的跨窗口共享状态按平台存放在主进程内存中，应用重启后需重新开始。重复启动应用会切回现有控制台。控制台通过同源 `POST /api/quit` 让服务退出，主进程随之结束。关闭控制台主窗口也会退出应用，服务检测到父进程管道关闭后停止。
 
-```json
-{
-  "platform": "boss",
-  "externalId": "平台岗位 ID",
-  "title": "岗位名称",
-  "company": "公司名称",
-  "salary": "薪资文本",
-  "city": "城市",
-  "detail": "完整 JD",
-  "url": "岗位链接"
-}
-```
+## 源码版与外部浏览器
 
-统一策略至少包含：
+`launch.py` 或 `main.py` 启动本地服务，数据沿用项目路径。浏览器通过油猴加载 `unified_platform.user.js`。`GET /api/app-info` 从本地脚本头部读取版本。统一脚本只在 `http://127.0.0.1:8000/` 的顶层窗口报告版本。控制台监听 `goodjobs:ready`，也可发送 `goodjobs:check` 主动查询。脚本未加载或旧版没有响应时提示检查安装。此协议只控制提示，不参与登录、评分和投递授权。源码版不支持通过 `POST /api/quit` 退出。
 
-```json
-{
-  "searchKeywords": [],
-  "excludedKeywords": [],
-  "companyBlockKeywords": [],
-  "threshold": 80,
-  "jobsPerKeyword": 20,
-  "deliveryMode": "screen_only",
-  "resumeId": null,
-  "scoring": {
-    "title_strong_keywords": {},
-    "title_medium_keywords": {},
-    "detail_infra_keywords": {},
-    "detail_support_keywords": {},
-    "title_block_keywords": {},
-    "title_penalty_keywords": {},
-    "detail_negative_keywords": {}
-  }
-}
-```
+## 适配约束
 
-`scoring` 必须属于当前策略。免费模式先由 `local_strategy_service.py` 从简历列出多个候选职业方向，用户确认目标方向后再按对应模板生成；Agent 模式由 Agent 结果生成或根据其结构化字段编译，纯手动模式由用户输入编译。模板中的相邻方向只能默认扣分，只有用户明确填写的排除词可以硬拦截。评分器只有在没有已确认的新策略时才兼容读取旧 `user_config.json`，不能把某个用户的固定词库套到其他用户身上。
+- BOSS 桌面版为每次详情请求创建独立的后台窗口，只接收该窗口在时限内返回的对应岗位数据。搜索页跳转、关闭或请求结束时销毁后台窗口。外部浏览器通过请求 ID 和岗位路径核对详情回执。跨页保留的启动信号只在原标签生效。沟通尝试受同源锁和本地七天记录保护。
+- 智联和前程无忧的进度与暂停状态按平台分开保存。只有刚发起的跳转、正确结果页和当前关键词匹配才会自动续跑。与平台无关的新页面不得抢占任务。
+- 智联优先核对右侧详情的标题、公司、薪资、链接和正文。只有匹配的当前详情区允许点击投递。旧版详情标签要求请求标记、完整 ID 和 URL 一致。
+- 前程无忧的搜索接口只按真实岗位 ID 补充描述。无绑定 ID 的卡片不能仅凭同名同薪资直接投递。详情页申请还要认领一次性请求，防止刷新重复执行。应届生与校招子站只提示手动处理。
+- 修改适配逻辑后先跑对应的 Node 测试，再重新生成统一脚本与试用包。`tests/desktop_smoke.cjs` 通过 Playwright 启动打包后的 Electron 应用，`tests/browser_smoke.cjs` 使用 Chrome 加载源码包。两者都使用模拟招聘页面，不能验证真实登录态、网站最新 DOM 或实际投递结果。
 
-## 浏览器适配器契约
+## 边界
 
-每个平台执行器需要提供这些逻辑动作：
-
-```javascript
-class PlatformAdapter {
-  isLoggedIn() {}
-  searchJobs(strategy) {}
-  getJobList() {}
-  getJobDetail(job) {}
-  sendGreeting(job, message) {}
-  sendResume(job, resume, deliveryPreference) {}
-  getMessages() {}
-}
-```
-
-返回值必须区分 `success`、`unsupported`、`requires_reply`、`requires_manual_review` 和 `failed`，不能把找不到入口视为成功。
-
-## 能力协商
-
-后端 `platforms.py` 是能力注册表。调度器应先读取能力，再选择执行路径：
-
-```text
-支持首次附件      -> 招呼语 + 附件
-不支持首次附件    -> 先发送招呼语
-支持聊天附件      -> 建立聊天后发送 PDF/图片
-仅支持平台简历    -> 选择平台已有简历
-以上均不支持      -> 标记为需要人工处理
-```
-
-能力必须由真实页面测试确认，不能根据产品宣传或猜测填写。
-
-## 硬规则顺序
-
-```text
-登录状态
-  -> 每日上限
-  -> 岗位去重
-  -> 公司黑名单
-  -> 用户排除词
-  -> 规则评分
-  -> 边界岗位 Agent
-  -> 投递模式
-  -> 平台能力
-  -> 执行动作与日志
-```
-
-Agent 不能覆盖公司黑名单、每日上限或用户明确排除条件。
-
-## 公司名称是跨平台硬字段
-
-Boss、智联和前程无忧的适配器都必须从至少两个来源提取公司名称：岗位列表卡片和岗位详情/结构化数据。选择器登记在 `platforms.py` 的 `companyExtraction` 中。
-
-无论用户是否配置公司黑名单，只要 `company` 缺失或等于“公司”“企业信息”等栏目标题，后端都只允许评分和记录，强制 `autoSend=false`。平台适配器不得在公司未知时执行打招呼或发送简历。
-
-## 新平台验收标准
-
-一个平台只有同时满足下面条件，才能在 `platforms.py` 标记为 `implemented: true`：
-
-1. 可以可靠判断登录状态。
-2. 可以按关键词搜索并翻页或继续加载。
-3. 能提取岗位 ID、名称、公司、薪资和完整 JD。
-4. 公司黑名单在任何联系动作之前生效。
-5. 只筛选、审核、自动发送三种模式均已验证。
-6. 每一种声称支持的简历发送方式都有成功和失败日志。
-7. 选择器失效、弹窗、频控和登录过期时会安全停止，不会误点。
-8. 使用测试账号完成小批量人工复核。
-
-## 当前实现状态
-
-- Boss：现有 Tampermonkey 执行链已接入，支持规则评分、公司名、招呼和平台已有简历。
-- 智联：搜索、列表、详情、公司/JD 提取和自动沟通已用真实页面校准；审核模式逐岗确认，自动模式连续处理并在异常时停止。智联网页端未暴露已验证的回复列表和简历工具栏，不声称支持未验证的回复后附件发送。
-- 前程无忧：能力登记、配置入口和不发送的全链路测试适配器已完成；真实页面选择器待首轮运行校准，发送能力未开放。
-
-后续把 Boss 脚本从单文件拆分成公共调度器与 `BossAdapter` 时，应保持现有 `/client-config`、`/get-job-score` 和 `/log-action` 协议，以避免同时重写已验证的评分链路。
+服务仅监听本机回环地址，配置、简历和日志保存在本机。它面向每个人在自己的电脑上使用。没有共享实例的账号隔离和多用户权限管理。

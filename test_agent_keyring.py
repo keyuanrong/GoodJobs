@@ -57,14 +57,21 @@ class KeyringTests(unittest.TestCase):
             product_store.get_api_key('bailian')
         self.assertTrue(self.path.exists())
 
-    def test_public_config_exposes_only_key_presence(self):
+    def test_local_config_ignores_legacy_model_updates_without_accessing_keyring(self):
         config_path = Path(self.directory.name) / 'product_config.json'
-        with patch.object(product_store, 'CONFIG_PATH', config_path):
-            product_store.save_product_config({'agent': {'provider': 'deepseek', 'model': 'deepseek-chat', 'apiKey': 'deep-secret'}})
-            public = product_store.get_product_config()
-        self.assertTrue(public['agent']['hasApiKey'])
-        self.assertNotIn('apiKey', public['agent'])
-        self.assertNotIn('deep-secret', config_path.read_text())
+        self.path.write_text(json.dumps({'qwenApiKey': 'legacy-key'}))
+        with patch.object(product_store, 'CONFIG_PATH', config_path), \
+             patch.object(product_store, '_keyring_call', side_effect=AssertionError('unexpected keyring access')):
+            public = product_store.save_product_config({
+                'mode': 'agent',
+                'agent': {'enabled': True, 'provider': 'deepseek', 'apiKey': 'ignored-key'},
+            })
+            internal = product_store.get_product_config(public=False)
+        self.assertEqual(public['mode'], 'manual')
+        self.assertNotIn('agent', public)
+        self.assertFalse(internal['agent']['enabled'])
+        self.assertNotIn('ignored-key', config_path.read_text())
+        self.assertTrue(self.path.exists())
 
 
 if __name__ == '__main__':

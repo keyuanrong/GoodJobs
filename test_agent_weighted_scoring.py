@@ -8,25 +8,25 @@ from core import evaluateJobMatch
 
 
 class AgentWeightedScoringTests(unittest.TestCase):
-    def test_confirmation_reconciles_edited_search_and_exclusions(self):
+    def test_confirmation_preserves_the_user_supplied_local_weights(self):
         old = {'mode': 'agent', 'strategy': {
             'source': 'agent', 'searchKeywords': ['旧方向'], 'targetRoles': ['旧方向'],
-            'excludedKeywords': [], 'scoring': {
-                'title_strong_keywords': {'旧方向': 85},
-                'title_penalty_keywords': {'纯SLAM': 30},
-                'title_block_keywords': {'纯SLAM': 100},
-            },
         }}
         with patch.object(main, 'get_product_config', return_value=old), \
              patch.object(main, 'save_product_config', side_effect=lambda value, **_: value):
             saved = asyncio.run(main.api_confirm_strategy({
                 'searchKeywords': 'VLA算法实习生',
                 'excludedKeywords': '销售',
+                'scoring': {
+                    'title_strong_keywords': {'VLA算法实习生': 89},
+                    'title_penalty_keywords': {'纯SLAM': 30},
+                },
             }))['strategy']
-        self.assertIn('VLA算法实习生', saved['scoring']['title_strong_keywords'])
-        self.assertNotIn('旧方向', saved['scoring']['title_strong_keywords'])
+        self.assertEqual(saved['source'], 'manual')
+        self.assertEqual(saved['targetRoles'], ['VLA算法实习生'])
+        self.assertEqual(saved['scoring']['title_strong_keywords'], {'VLA算法实习生': 89})
         self.assertEqual(saved['scoring']['title_penalty_keywords']['纯SLAM'], 30)
-        self.assertEqual(saved['scoring']['title_block_keywords'], {'销售': 100})
+        self.assertEqual(saved['excludedKeywords'], ['销售'])
 
     def test_removed_exclusion_does_not_keep_a_soft_penalty(self):
         previous = {'excludedKeywords': ['销售']}

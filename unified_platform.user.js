@@ -1,9 +1,12 @@
 // ==UserScript==
 // @name         goodJobs · 三平台统一脚本
 // @namespace    https://github.com/keyuanrong/resume-agent
-// @version      2026-11-25.1
-// @description  一个脚本内置 Boss、智联招聘、前程无忧和校招平台适配器
+// @version      2026-12-16.4
+// @description  使用本地规则筛选 BOSS 直聘、智联招聘、前程无忧的岗位
+// @match        http://127.0.0.1/*
 // @match        https://www.zhipin.com/*
+// @grant        GM_xmlhttpRequest
+// @connect      127.0.0.1
 // @match        https://www.zhaopin.com/*
 // @match        https://sou.zhaopin.com/*
 // @match        https://jobs.zhaopin.com/*
@@ -14,33 +17,2900 @@
 // @match        https://*.51job.com/*
 // @match        https://yingjiesheng.com/*
 // @match        https://*.yingjiesheng.com/*
-// @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
+// @grant        GM_addValueChangeListener
+// @grant        GM_removeValueChangeListener
 // @grant        GM_openInTab
 // @grant        unsafeWindow
-// @connect      127.0.0.1
 // @noframes
 // ==/UserScript==
 
 (function () {
     'use strict';
     if (window.top !== window.self) return;
+    // The console can check this browser's script version, never its settings or jobs.
+    if (location.origin === 'http://127.0.0.1:8000' && location.pathname === '/') {
+        const announce = () => window.dispatchEvent(new CustomEvent('goodjobs:ready', {
+            detail: JSON.stringify({version: '2026-12-16.4'}),
+        }));
+        window.addEventListener('goodjobs:check', announce);
+        announce();
+        return;
+    }
     const host = location.hostname.toLowerCase();
-    const isBoss = host.includes('zhipin.com');
-    const isMulti = host.includes('zhaopin.com') || host.includes('51job.com') || host.endsWith('yingjiesheng.com');
-    const run = source => {
-        try {
-            // Direct eval keeps the Tampermonkey GM_* APIs available to the embedded adapter.
-            eval(source);
-        } catch (error) {
-            const panel = document.createElement('div');
-            panel.textContent = `goodJobs 统一脚本执行失败：${error?.message || error}`;
-            panel.style.cssText = 'position:fixed;left:16px;bottom:16px;z-index:2147483647;padding:12px 16px;border-radius:8px;background:#7f1d1d;color:#fff;font:14px sans-serif';
-            (document.body || document.documentElement).appendChild(panel);
+    try {
+        if (host === 'www.zhipin.com') {
+            (function () {
+                'use strict';
+                function createKeywordBudget(limit) {
+                    const counts = new Map();
+                    const cap = Math.max(1, Number(limit) || 20);
+                    return {
+                        remaining: keyword => Math.max(0, cap - (counts.get(keyword) || 0)),
+                        record(keyword) { counts.set(keyword, (counts.get(keyword) || 0) + 1); },
+                        complete(keyword) { counts.set(keyword, cap); },
+                        next(keywords, currentIndex) {
+                            for (let step = 1; step <= keywords.length; step++) {
+                                const index = (currentIndex + step) % keywords.length;
+                                if (this.remaining(keywords[index]) > 0) return index;
+                            }
+                            return -1;
+                        },
+                    };
+                }
+                // 配置项
+                const OPTIONS = {
+                    serverHost: 'http://127.0.0.1:8000', // 本地服务的主机地址
+                    thread: 50, // 分数阈值，低于这个就不发消息了
+                    timestampTimeout: 3000, // 时间戳过期时间，单位毫秒，根据当前网络设定，建议不要太大。
+                    manualFilterWaitMs: 10000, // 每轮搜索后留给用户手动筛选的时间
+                    roundRestartDelayMs: 2000, // 本轮结束后，启动下一轮前的缓冲时间
+                    maxEmptyRounds: 3, // 连续多少轮没有拿到新岗位后停止，避免空转
+                    detailTimeout: 20000, // 获取职位详情超时时间
+                    openChatViewAfterGreet: true, // Boss沟通接口成功后打开只读聊天窗口
+                    preloadScrollPixels: 180, // 岗位预加载：每轮下滑像素
+                    preloadScrollWaitMs: 450, // 岗位预加载：每轮等待毫秒数
+                    preloadStableRoundsLimit: 24, // 岗位预加载：连续多少轮无增长后结束
+                    preloadMaxRounds: 300, // 岗位预加载：最多滑动多少轮
+                    maxJobsPerRound: 20, // 每轮最多实际评分多少个岗位，0 表示不限制
+                    maxJobsPerKeyword: 20, // 每个搜索词在本次启动最多查看的岗位数
+                    jobHistoryExpireDays: 7, // 已联系或发起过沟通的岗位在多少天内跳过
+                    jobHistoryResetToken: '', // 修改为一个新值时，仅自动清空一次岗位历史
+                    companyBlockKeywords: [], // 公司名称黑名单，命中后不评分、不打招呼
+                    preloadActivateCardEvery: 0, // 预加载时每隔多少轮尝试轻点一次左侧岗位卡片，0 表示关闭
+                    preloadActivateCardWaitMs: 250, // 轻点岗位卡片后的额外等待时间
+                };
+
+                // 元素选择器
+                const SEARCH = {
+                    SEARCHINPUT: '.search-form input:not([type="hidden"]), .search-box input:not([type="hidden"]), input.search-input, input[placeholder*="职位"], input[name="query"]', // 搜索框
+                    SEARCHBTN: '.search-btn', // 搜索按钮
+                    JOBLISTCTN: '.job-list-container', // 职位列表容器
+                    JOBLIST: '.rec-job-list', // 职位列表
+                    JOBCARD: '.job-card-box', // 左侧岗位卡片
+                    JOBHREFS: '.job-card-box .job-name, .job-card-box a[href*="/job_detail/"]', // 职位链接
+                    COMPANY: '.company-name, .company-info a[href*="/gongsi/"], .company-info a[href*="/company/"]', // 仅取明确的公司字段或公司链接
+                };
+                const DETAIL = {
+                    STARTCHAT: '.btn-startchat', // 开始聊天按钮
+                    NAMEBOX: '.name', // 职位名称盒子
+                    JOBNAME: '.name h1', // 职位名称
+                    SALARY: '.salary', // 职位薪资
+                    DETAIL: '.job-sec-text', // 职位详情
+                    COMPANY: '.job-detail-company .company-name, .job-detail-company a[href*="/gongsi/"], .job-detail-company a[href*="/company/"], .sider-company .company-name, .sider-company a[href*="/gongsi/"], .sider-company a[href*="/company/"]', // 招聘企业字段；招聘者所属机构单独从招聘者卡片提取
+                    CHATURL: 'redirect-url', // 聊天链接
+                };
+
+                const cleanCompanyName = (value) => String(value || '')
+                    .replace(/\s+/g, ' ')
+                    .replace(/^(公司名称|所属公司)[：:]?\s*/, '')
+                    .trim();
+
+                const invalidCompanyNames = new Set([
+                    '公司', '公司信息', '企业', '企业信息', '工商信息',
+                    '查看公司', '查看全部职位', '所属公司',
+                ]);
+
+                const normalizeCompanyName = (value) => cleanCompanyName(value)
+                    .toLowerCase().replace(/[\s·•（）()\[\]【】]/g, '');
+
+                const isUsableCompanyName = (value) => {
+                    const normalized = normalizeCompanyName(value);
+                    return normalized.length >= 2 && !invalidCompanyNames.has(normalized);
+                };
+
+                const extractBossCardCompany = (card) => {
+                    if (!card) return '';
+                    for (const element of card.querySelectorAll(SEARCH.COMPANY)) {
+                        const name = cleanCompanyName(element.innerText || element.textContent);
+                        if (isUsableCompanyName(name)) return name;
+                    }
+                    return '';
+                };
+
+                const extractRecruiterCompany = (recruiter) => {
+                    const roleLine = String(recruiter?.querySelector('.boss-info-attr')?.innerText || '').trim();
+                    const parts = roleLine.match(/^(.+?)\s*[·•]\s*(.+)$/);
+                    if (!parts) return '';
+                    const company = cleanCompanyName(parts[1]);
+                    const role = parts[2].trim();
+                    const recruiterName = String(recruiter.innerText || '').split('\n')[0].trim();
+                    if (!isUsableCompanyName(company) || company === recruiterName || company.length > 80) return '';
+                    if (!/猎头|代招|招聘|人事|HR|工程师|算法|技术|创始人|合伙人|CEO|CTO|经理|主管|负责人|总监|运营|产品|销售/i.test(role)) return '';
+                    return company;
+                };
+
+                // 日志记录
+                class Logger {
+                    constructor(startFn, pauseFn) {
+                        // 校验函数
+                        if (startFn && !Function.prototype.isPrototypeOf(startFn)) {
+                            throw new Error('参数错误，startFn应为函数');
+                        }
+                        if (pauseFn && !Function.prototype.isPrototypeOf(pauseFn)) {
+                            throw new Error('参数错误，pauseFn应为函数');
+                        }
+                        // 创建元素
+                        const ctn = document.createElement('div');
+                        const btnBox = document.createElement('div');
+                        const clearBtn = document.createElement('div');
+                        const runBtn = document.createElement('div');
+                        const foldBtn = document.createElement('div');
+                        const msgList = document.createElement('div');
+                        ctn.style.cssText = `
+                            position: fixed;
+                            bottom: 16px;
+                            left: 16px;
+                            width: min(380px, calc(100vw - 32px));
+                            box-sizing: border-box;
+                            background-color: rgba(20, 30, 46, 0.92);
+                            color: #fff;
+                            z-index: 9999;
+                            font-size: 14px;
+                            border-radius: 10px;
+                        `;
+                        btnBox.style.cssText = `
+                            width: 100%;
+                            box-sizing: border-box;
+                            height: 32px;
+                            display: flex;
+                            align-items: center;
+                            justify-content: flex-end;
+                        `;
+                        clearBtn.style.cssText = runBtn.style.cssText = foldBtn.style.cssText = `
+                            width: 60px;
+                            height: 32px;
+                            line-height: 32px;
+                            text-align: center;
+                            cursor: pointer;
+                        `;
+                        msgList.style.cssText = `
+                            width: 100%;
+                            box-sizing: border-box;
+                            height: 240px;
+                            padding: 2px 12px 8px;
+                            overflow-y: auto;
+                            display: flex;
+                            flex-direction: column;
+                            gap: 4px;
+                        `;
+                        clearBtn.innerText = "清空";
+                        runBtn.innerText = "开始";
+                        foldBtn.innerText = "收起";
+                        document.body.appendChild(ctn);
+                        ctn.appendChild(btnBox);
+                        btnBox.appendChild(clearBtn);
+                        btnBox.appendChild(runBtn);
+                        btnBox.appendChild(foldBtn);
+                        ctn.appendChild(msgList);
+                        this.list = msgList;
+                        this.runBtn = runBtn;
+                        this.__pause = true;
+                        clearBtn.addEventListener('click', () => this.clear());
+                        runBtn.addEventListener('click', () => {
+                            this.__pause = !this.__pause;
+                            if (this.__pause) {
+                                runBtn.innerText = "继续";
+                                pauseFn?.();
+                            } else {
+                                runBtn.innerText = "暂停";
+                                startFn?.();
+                            }
+                        });
+                        foldBtn.addEventListener('click', () => {
+                            if (foldBtn.innerText === "展开") {
+                                msgList.style.height = "240px";
+                                foldBtn.innerText = "收起";
+                            } else {
+                                msgList.style.height = "32px";
+                                this.list.scrollTop = this.list.scrollHeight;
+                                foldBtn.innerText = "展开";
+                            }
+                        });
+                    }
+
+                    add(message) {
+                        const item = document.createElement('div');
+                        item.textContent = message;
+                        this.list.appendChild(item);
+                        this.list.scrollTop = this.list.scrollHeight;
+                    }
+
+                    divider() {
+                        const item = document.createElement('div');
+                        item.style.cssText = `
+                            width: 100%;
+                            border-top: 1px dashed rgba(255, 255, 255, 0.6);
+                        `;
+                        this.list.appendChild(item);
+                        this.list.scrollTop = this.list.scrollHeight;
+                    }
+
+                    clear() {
+                        while (this.list.firstChild) {
+                            this.list.removeChild(this.list.firstChild);
+                        }
+                    }
+
+                    finish() {
+                        this.__pause = true;
+                        this.runBtn.innerText = '开始';
+                    }
+                }
+
+                const SEARCH_PATH = '/web/geek/job';
+                const SEARCH_KEY = '__zhipin_search';
+                const DETAIL_PREFIX = '__zhipin_detail_';
+                const LOGIN_HINT = '请先在 BOSS 直聘完成登录或验证，再回到职位列表重新开始';
+                const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+                function isAccessPage() {
+                    return /^\/web\/user\/?$/i.test(location.pathname)
+                        || /\/(?:login|captcha|verify|security-check)(?:\/|$)/i.test(location.pathname);
+                }
+
+                function verifySearch(keyword) {
+                    if (isAccessPage()) throw new Error(LOGIN_HINT);
+                    const query = new URL(location.href).searchParams.get('query');
+                    const normalize = value => value.trim().toLowerCase().replace(/\s+/g, '');
+                    // 输入框由脚本填写，不能用输入框的值证明列表已完成切换。
+                    if (!location.pathname.startsWith(SEARCH_PATH) || !query || normalize(query) !== normalize(keyword)) {
+                        throw new Error(`未确认「${keyword}」的搜索结果，请先手动搜索该词后重新开始`);
+                    }
+                }
+
+                // 等待所需字段真正有值，包括页面先渲染空容器、再填入文字的情况。
+                function waitForDom(read, timeoutMs) {
+                    const initial = read();
+                    if (initial || timeoutMs <= 0) return Promise.resolve(initial);
+                    return new Promise(resolve => {
+                        const observer = new MutationObserver(() => {
+                            const value = read();
+                            if (value) finish(value);
+                        });
+                        function finish(value) {
+                            observer.disconnect();
+                            clearTimeout(timer);
+                            resolve(value);
+                        }
+                        const timer = setTimeout(() => finish(null), timeoutMs);
+                        observer.observe(document.documentElement, {
+                            childList: true, subtree: true, characterData: true,
+                            attributes: true, attributeFilter: ['href', 'data-url', 'redirect-url'],
+                        });
+                    });
+                }
+
+                // 统一使用脚本头声明的 GM_xmlhttpRequest，连接失败后可以直接再次点击开始。
+                class Api {
+                    request(path, payload) {
+                        return new Promise((resolve, reject) => {
+                            const failed = () => reject(new Error('连接本地控制台失败，请重新打开 GoodJobs 控制台'));
+                            GM_xmlhttpRequest({
+                                method: payload ? 'POST' : 'GET',
+                                url: OPTIONS.serverHost + path,
+                                headers: {'Content-Type': 'application/json'},
+                                data: payload ? JSON.stringify(payload) : undefined,
+                                timeout: 30000,
+                                onerror: failed,
+                                ontimeout: failed,
+                                onabort: failed,
+                                onload(response) {
+                                    if (response.status !== 200) {
+                                        reject(new Error(`本地控制台请求失败（${response.status}）`));
+                                        return;
+                                    }
+                                    try {
+                                        const data = response.responseText ?? response.response;
+                                        resolve(typeof data === 'string' ? JSON.parse(data) : data);
+                                    } catch {
+                                        reject(new Error('本地控制台返回的数据格式异常'));
+                                    }
+                                },
+                            });
+                        });
+                    }
+
+                    getJobScore(job) {
+                        return this.request('/get-job-score', job);
+                    }
+
+                    async logAction(payload) {
+                        try {
+                            await this.request('/log-action', {platform: 'boss', scene: 'search', ...payload});
+                        } catch (error) {
+                            console.warn('记录岗位处理结果失败', error);
+                        }
+                    }
+                }
+
+                function getCompanyName() {
+                    for (const element of document.querySelectorAll(DETAIL.COMPANY)) {
+                        const name = cleanCompanyName(element.innerText || element.textContent);
+                        if (isUsableCompanyName(name)) return name;
+                    }
+                    for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+                        try {
+                            const parsed = JSON.parse(script.textContent);
+                            const items = Array.isArray(parsed) ? parsed : (parsed?.['@graph'] || [parsed]);
+                            for (const item of items) {
+                                const name = cleanCompanyName(item?.hiringOrganization?.name);
+                                if (isUsableCompanyName(name)) return name;
+                            }
+                        } catch {
+                            // 不是有效的岗位结构化信息，继续读取其他来源。
+                        }
+                    }
+                    return '';
+                }
+
+                const elementText = el => String(el?.innerText || el?.textContent || '').trim();
+
+                function bossUrl(value) {
+                    if (!value) return '';
+                    try {
+                        const url = new URL(value, location.origin);
+                        return url.origin === location.origin ? url.href : '';
+                    } catch {
+                        return '';
+                    }
+                }
+
+                function readDetailText() {
+                    const titleEl = document.querySelector(DETAIL.JOBNAME);
+                    const title = elementText(titleEl);
+                    const detail = elementText(document.querySelector(DETAIL.DETAIL));
+                    if (!title || !detail || /^(加载中|正在加载|loading)[.。…]*$/i.test(detail)) return null;
+                    const nameBox = titleEl.closest(DETAIL.NAMEBOX);
+                    return {title, detail, salary: elementText(nameBox?.querySelector(DETAIL.SALARY))};
+                }
+
+                async function readBossDetail(deadline, live) {
+                    const fields = await waitForDom(() => {
+                        const text = readDetailText();
+                        if (!text || !live) return text;
+                        const button = document.querySelector(DETAIL.STARTCHAT);
+                        if (!button || !elementText(button)) return null;
+                        if (elementText(button) !== '立即沟通') return text;
+                        return button.dataset.url && button.getAttribute(DETAIL.CHATURL) ? text : null;
+                    }, Math.max(0, Math.min(10000, deadline - Date.now() - 500))) || readDetailText();
+                    if (!fields) return {skip: true, skipReason: '职位名称或职位描述尚未加载，未评分'};
+
+                    const recruiter = document.querySelector('.job-boss-info');
+                    const recruiterCompany = extractRecruiterCompany(recruiter);
+                    const agencyRole = elementText(recruiter).match(/猎头顾问|猎头经理|猎头招聘|猎头服务|代理招聘|代招/)?.[0] || '';
+                    const hiringCompany = getCompanyName();
+                    const companyType = hiringCompany ? 'hiring_company'
+                        : recruiterCompany ? (agencyRole ? 'recruiter_agency' : 'recruiter_company') : 'unknown';
+                    const button = document.querySelector(DETAIL.STARTCHAT);
+                    const actionText = elementText(button);
+                    const chatUrl = bossUrl(button?.getAttribute(DETAIL.CHATURL));
+                    const addUrl = bossUrl(button?.dataset.url);
+                    return {
+                        ...fields, company: hiringCompany || recruiterCompany, companyType, recruiterCompany, agencyRole,
+                        skip: false, chatUrl, addUrl,
+                        talked: button?.dataset.isfriend === 'true' || /继续沟通|已沟通/.test(actionText),
+                        contactAvailable: actionText === '立即沟通' && Boolean(chatUrl && addUrl),
+                    };
+                }
+
+                function withCardCompany(info, cardCompany) {
+                    const cardHasDifferentCompany = isUsableCompanyName(cardCompany)
+                        && normalizeCompanyName(cardCompany) !== normalizeCompanyName(info.recruiterCompany);
+                    if ((info.companyType === 'recruiter_agency' && cardHasDifferentCompany)
+                        || (!isUsableCompanyName(info.company) && isUsableCompanyName(cardCompany))) {
+                        return {...info, company: cardCompany, companyType: 'list_card_company'};
+                    }
+                    return info;
+                }
+
+                // 每个搜索页只复用自己的详情标签页。以请求 ID 和岗位路径校验回执，
+                // 慢页面、其他搜索窗口及手动打开的职位都不能给下一个岗位回传数据。
+                const uniqueId = () => crypto.randomUUID();
+                function requestBossDetail(href, target, live, timeoutMs) {
+                    if (typeof embeddedBoss !== 'undefined') return embeddedBoss.request(href, live, timeoutMs);
+                    const path = new URL(href).pathname;
+                    const requestId = uniqueId();
+                    const key = `goodJobs.boss.${requestId}`;
+                    const request = {requestId, path, live, deadline: Date.now() + timeoutMs};
+                    return new Promise((resolve, reject) => {
+                        const channel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(key) : null;
+                        const receive = message => {
+                            if (message?.requestId === requestId && message.path === path && message.data) {
+                                finish(message.data);
+                            }
+                        };
+                        const storageListener = event => {
+                            if (event.key === key && event.newValue) receive(JSON.parse(event.newValue));
+                        };
+                        const timer = setTimeout(() => finish({
+                            skip: true, timedOut: true, skipReason: '获取职位详情超时，请检查登录状态',
+                        }), timeoutMs);
+                        function finish(data, error) {
+                            clearTimeout(timer);
+                            if (channel) channel.close();
+                            else window.removeEventListener('storage', storageListener);
+                            localStorage.removeItem(target);
+                            if (error) reject(error);
+                            else resolve(data);
+                        }
+                        try {
+                            if (channel) channel.addEventListener('message', event => receive(event.data));
+                            else window.addEventListener('storage', storageListener);
+                            localStorage.setItem(target, JSON.stringify(request));
+                            if (!window.open(href, target)) {
+                                finish(null, new Error('浏览器拦截了职位详情窗口，请允许 BOSS 直聘弹窗后重新开始'));
+                            }
+                        } catch (error) {
+                            finish(null, error);
+                        }
+                    });
+                }
+
+                async function respondToDetailRequest() {
+                    if (!window.name.startsWith(DETAIL_PREFIX)) return;
+                    const rawRequest = localStorage.getItem(window.name);
+                    if (!rawRequest) return;
+                    const request = JSON.parse(rawRequest);
+                    const {requestId, path, deadline, live} = request;
+                    if (!requestId || Date.now() >= deadline) return;
+                    // 登录跳转仅回传停止信号。职位数据仍必须来自请求中的原始路径。
+                    if (path !== location.pathname && !isAccessPage()) return;
+                    let data = isAccessPage() ? null : await readBossDetail(deadline, live);
+                    if (localStorage.getItem(window.name) !== rawRequest) return;
+                    if (isAccessPage()) data = {skip: true, stop: true, skipReason: LOGIN_HINT};
+                    else if (path !== location.pathname || !data) return;
+                    const key = `goodJobs.boss.${requestId}`;
+                    const message = {requestId, path, data};
+                    if (typeof BroadcastChannel !== 'undefined') {
+                        const channel = new BroadcastChannel(key);
+                        channel.postMessage(message);
+                        channel.close();
+                    } else {
+                        localStorage.setItem(key, JSON.stringify(message));
+                        localStorage.removeItem(key);
+                    }
+                }
+
+                const historyKey = 'goodJobs.jobHistory.v1';
+                const resetKey = 'goodJobs.jobHistoryResetToken.v1';
+                function jobKey(href) {
+                    const url = new URL(href);
+                    return url.origin + url.pathname.replace(/\/+$/, '');
+                }
+
+                class JobHistory {
+                    constructor(days) {
+                        this.ttl = Math.max(0, Number(days) || 0) * 86400000;
+                    }
+
+                    reset(token) {
+                        if (!token || localStorage.getItem(resetKey) === String(token)) return false;
+                        localStorage.removeItem(historyKey);
+                        localStorage.setItem(resetKey, token);
+                        return true;
+                    }
+
+                    entries() {
+                        if (!this.ttl) return {};
+                        const cutoff = Date.now() - this.ttl;
+                        try {
+                            const stored = JSON.parse(localStorage.getItem(historyKey) || '{}');
+                            return Object.fromEntries(Object.entries(stored).filter(([, time]) => Number(time) > cutoff));
+                        } catch {
+                            return {};
+                        }
+                    }
+
+                    has(href, entries = this.entries()) {
+                        // 兼容旧脚本以 jobId 为键的去重记录。
+                        const legacy = new URL(href).searchParams.get('jobId');
+                        return Boolean(entries[jobKey(href)] || (legacy && entries[`jobId:${legacy}`]));
+                    }
+
+                    remember(href) {
+                        if (!this.ttl) return;
+                        const entries = this.entries();
+                        entries[jobKey(href)] = Date.now();
+                        localStorage.setItem(historyKey, JSON.stringify(entries));
+                    }
+                }
+
+                function getBlockedCompanyKeyword(company) {
+                    const name = normalizeCompanyName(company);
+                    return (OPTIONS.companyBlockKeywords || []).find(keyword => {
+                        const term = normalizeCompanyName(keyword);
+                        return term && name.includes(term);
+                    });
+                }
+
+                const liveMode = config => config.executionMode === 'live' && config.deliveryMode === 'auto';
+
+                function canGreet(config, job, decision) {
+                    return liveMode(config) && config.platforms?.boss?.enabled === true
+                        && isUsableCompanyName(job.company) && Boolean(job.title && job.detail)
+                        && decision.autoSend === true && decision.executionMode === 'live'
+                        && decision.decisionMode === 'auto' && !decision.companyMissing && !decision.blocked && !decision.blockedBy
+                        && Number.isFinite(decision.score) && decision.score >= OPTIONS.thread;
+                }
+
+                function greetingAuthorized(plan) {
+                    return plan?.platform === 'boss' && liveMode(plan) && plan.allowExecute === true
+                        && !plan.blockedBy && plan.plannedActions?.some(item => item.type === 'send_greeting');
+                }
+
+                class Zhipin {
+                    constructor() {
+                        this.targets = {chatView: '__zhipin_chat_view', detail: DETAIL_PREFIX + uniqueId()};
+                        this.api = new Api();
+                        this.running = false;
+                        this.pausePromise = null;
+                        this.pauseCount = 0;
+                    }
+
+                    run() {
+                        if (typeof embeddedBoss !== 'undefined') {
+                            const task = embeddedBoss.current();
+                            if (task) {
+                                if (isAccessPage()) return embeddedBoss.reply({skip: true, stop: true, skipReason: LOGIN_HINT});
+                                if (task.path !== location.pathname) return embeddedBoss.reply({skip: true, stop: true,
+                                    skipReason: '职位详情已跳转，请确认登录状态后重新开始'});
+                                return readBossDetail(task.deadline, task.live).then(embeddedBoss.reply);
+                            }
+                        } else if (window.name.startsWith(DETAIL_PREFIX)) return respondToDetailRequest();
+                        if (location.pathname.startsWith('/job_detail/') || location.pathname.startsWith('/web/geek/chat')) return;
+                        if (isAccessPage()) {
+                            sessionStorage.removeItem(SEARCH_KEY);
+                            return;
+                        }
+                        if (!location.pathname.startsWith(SEARCH_PATH)) {
+                            new Logger(() => {
+                                sessionStorage.setItem(SEARCH_KEY, Date.now());
+                                location.assign(SEARCH_PATH);
+                            });
+                            return;
+                        }
+                        this.logger = new Logger(() => this.startOrResume(), () => this.pause());
+                        this.logger.add('BOSS 直聘 · 点击开始，使用本地控制台保存的规则');
+                        document.clearGoodJobsHistory = () => {
+                            localStorage.removeItem(historyKey);
+                            this.logger.add('已清空岗位去重记录');
+                            return true;
+                        };
+                        const openedAt = Number(sessionStorage.getItem(SEARCH_KEY));
+                        sessionStorage.removeItem(SEARCH_KEY);
+                        const age = Date.now() - openedAt;
+                        if (age >= 0 && age < OPTIONS.timestampTimeout) this.logger.runBtn.click();
+                    }
+
+                    pause() {
+                        if (!this.running || this.pausePromise) return;
+                        this.pauseCount++;
+                        this.pausePromise = new Promise(resolve => { this.resume = resolve; });
+                        this.logger.add('已暂停，点击继续可接着处理当前岗位');
+                    }
+
+                    async waitIfPaused() {
+                        while (this.pausePromise) await this.pausePromise;
+                    }
+
+                    async startOrResume() {
+                        if (this.running) {
+                            if (this.pausePromise) {
+                                this.pausePromise = null;
+                                this.resume();
+                            }
+                            return;
+                        }
+                        this.running = true;
+                        try {
+                            const config = await this.api.request('/client-config');
+                            const tags = [...new Set((config.tags || []).map(tag => tag.trim()).filter(Boolean))];
+                            if (!config.strategyRevision) throw new Error('请更新并重启本地控制台，再重新开始');
+                            if (!config.strategyConfirmed || !tags.length) {
+                                throw new Error('请先在本地控制台填写搜索词并保存规则');
+                            }
+                            if (liveMode(config) && config.platforms?.boss?.enabled !== true) {
+                                throw new Error('BOSS 直聘未开启自动发送，请先在控制台开启，或切换到仅筛选');
+                            }
+                            this.config = config;
+                            Object.assign(OPTIONS, config.frontend);
+                            this.logger.add(liveMode(config) ? '自动发送，符合条件的岗位将首次打招呼' : '仅筛选，不会发消息');
+                            this.history = new JobHistory(OPTIONS.jobHistoryExpireDays);
+                            this.history.reset(OPTIONS.jobHistoryResetToken);
+                            const history = this.history;
+                            let syncing = false;
+                            this.syncTimer = window.setInterval(async () => {
+                                if (syncing) return;
+                                syncing = true;
+                                try {
+                                    const {resetToken} = await this.api.request('/api/job-history/control');
+                                    if (this.running && history === this.history && history.reset(resetToken)) {
+                                        this.logger.add('已同步清空岗位去重记录');
+                                    }
+                                } catch { /* 暂时离线时保留去重记录。 */ }
+                                finally { syncing = false; }
+                            }, 3000);
+                            await this.scan(tags);
+                        } catch (error) {
+                            this.logger.add(`任务已停止，${error.message || error}`);
+                        } finally {
+                            window.clearInterval(this.syncTimer);
+                            this.running = false;
+                            this.pausePromise = null;
+                            this.logger.finish();
+                        }
+                    }
+
+                    async search(keyword) {
+                        const controls = await waitForDom(() => {
+                            const button = document.querySelector(SEARCH.SEARCHBTN);
+                            const input = document.querySelector(SEARCH.SEARCHINPUT)
+                                || button?.closest('form')?.querySelector('input:not([type="hidden"])');
+                            return input && button ? {input, button} : null;
+                        }, 10000);
+                        if (!controls) throw new Error('找不到职位搜索框，请确认已登录并进入职位搜索页');
+                        await this.waitIfPaused();
+                        window.scrollTo({top: 0, left: 0});
+                        controls.input.value = keyword;
+                        controls.input.dispatchEvent(new Event('input', {bubbles: true}));
+                        controls.button.click();
+                        this.logger.add(`搜索「${keyword}」，可在 ${Math.ceil(OPTIONS.manualFilterWaitMs / 1000)} 秒内设置地区、薪资`);
+                        await sleep(OPTIONS.manualFilterWaitMs);
+                        await this.waitIfPaused();
+                        verifySearch(keyword);
+                    }
+
+                    async collectJobs(limit, processed) {
+                        const cards = new Map();
+                        const list = () => document.querySelector(SEARCH.JOBLIST) || document.querySelector(SEARCH.JOBLISTCTN);
+                        const loaded = await waitForDom(() => list() || document.querySelector('.job-empty, .no-job'), 10000);
+                        if (!loaded) throw new Error('职位列表未加载，请检查登录状态和搜索页面');
+                        if (!list()) return [];
+                        let stable = 0;
+                        for (let round = 1; round <= OPTIONS.preloadMaxRounds; round++) {
+                            await this.waitIfPaused();
+                            const before = cards.size;
+                            const history = this.history.entries();
+                            const links = list()?.querySelectorAll(SEARCH.JOBHREFS) || [];
+                            let lastCard;
+                            for (const link of links) {
+                                const href = bossUrl(link.href || link.closest('a[href]')?.href);
+                                if (!href || !new URL(href).pathname.startsWith('/job_detail/')) continue;
+                                lastCard = link.closest(SEARCH.JOBCARD);
+                                const key = jobKey(href);
+                                if (processed.has(key) || cards.has(key) || this.history.has(href, history)) continue;
+                                cards.set(key, {href, company: extractBossCardCompany(lastCard)});
+                                if (cards.size >= limit) return [...cards.values()];
+                            }
+                            stable = cards.size === before ? stable + 1 : 0;
+                            if (stable >= OPTIONS.preloadStableRoundsLimit) break;
+                            if (OPTIONS.preloadActivateCardEvery && round % OPTIONS.preloadActivateCardEvery === 0 && lastCard) {
+                                lastCard.click();
+                                await sleep(OPTIONS.preloadActivateCardWaitMs);
+                            }
+                            window.scrollBy({top: OPTIONS.preloadScrollPixels, left: 0, behavior: 'smooth'});
+                            await sleep(OPTIONS.preloadScrollWaitMs);
+                        }
+                        return [...cards.values()];
+                    }
+
+                    async scan(tags) {
+                        const budget = createKeywordBudget(OPTIONS.maxJobsPerKeyword);
+                        const processed = new Set();
+                        const emptyRounds = new Map();
+                        let index = -1;
+                        let consecutiveTimeouts = 0;
+                        while ((index = budget.next(tags, index)) >= 0) {
+                            await this.waitIfPaused();
+                            const keyword = tags[index];
+                            this.logger.divider();
+                            await this.search(keyword);
+                            const limit = Math.min(OPTIONS.maxJobsPerRound || Infinity, budget.remaining(keyword));
+                            const cards = await this.collectJobs(limit, processed);
+                            let count = 0;
+                            for (const card of cards) {
+                                await this.waitIfPaused();
+                                verifySearch(keyword);
+                                if (this.history.has(card.href)) continue;
+                                processed.add(jobKey(card.href));
+                                budget.record(keyword);
+                                count++;
+                                this.logger.add(`已查看 ${processed.size} 个岗位，「${keyword}」剩余 ${budget.remaining(keyword)} 个`);
+                                const response = await requestBossDetail(card.href, this.targets.detail, liveMode(this.config), OPTIONS.detailTimeout);
+                                await this.waitIfPaused();
+                                consecutiveTimeouts = response.timedOut ? consecutiveTimeouts + 1 : 0;
+                                await this.processJob(card.href, withCardCompany(response, card.company), keyword);
+                                if (consecutiveTimeouts >= 2) throw new Error('详情页连续两次超时，请检查登录状态和弹窗权限后重新开始');
+                            }
+                            const empty = count ? 0 : (emptyRounds.get(keyword) || 0) + 1;
+                            emptyRounds.set(keyword, empty);
+                            if (empty >= OPTIONS.maxEmptyRounds) {
+                                this.logger.add(`「${keyword}」没有更多新岗位`);
+                                budget.complete(keyword);
+                            }
+                            if (budget.next(tags, index) >= 0) await sleep(OPTIONS.roundRestartDelayMs);
+                        }
+                        this.logger.add(`搜索完成，共查看 ${processed.size} 个岗位`);
+                    }
+
+                    async processJob(href, jobInfo, keyword) {
+                        const api = this.api;
+                        const {title, salary, company, companyType, recruiterCompany, detail} = jobInfo;
+                        const metadata = {title, salary, company, companyType, recruiterCompany};
+                        const log = event => api.logAction({...metadata, ...event});
+                        if (jobInfo.skip || !title || !detail) {
+                            const reason = jobInfo.skipReason || '岗位详情不完整，未评分';
+                            await log({action: 'job_skip', reason});
+                            if (jobInfo.stop) throw new Error(reason);
+                            return this.logger.add(reason);
+                        }
+                        const companyBlacklistEnabled = OPTIONS.companyBlockKeywords?.length > 0;
+                        if (companyBlacklistEnabled && !isUsableCompanyName(jobInfo.company)) {
+                            this.logger.add(`「${title}」公司未知，无法核对屏蔽名单，已跳过`);
+                            return log({action: 'job_company_unknown'});
+                        }
+                        const blocked = getBlockedCompanyKeyword(jobInfo.company);
+                        if (blocked) {
+                            this.logger.add(`「${company}」命中屏蔽名单，已跳过`);
+                            return log({action: 'job_company_blocked', matchedKeyword: blocked});
+                        }
+                        if (jobInfo.talked) {
+                            this.history.remember(href);
+                            this.logger.add(`「${title}」已经沟通过，已跳过`);
+                            return log({action: 'job_already_talked'});
+                        }
+                        const job = {platform: 'boss', ...metadata, detail};
+                        const decision = await api.getJobScore(job);
+                        if (!Number.isFinite(decision?.score)) throw new Error('岗位评分结果异常，请检查本地控制台');
+                        if (!decision.strategyRevision) throw new Error('请更新并重启本地控制台，再重新开始');
+                        if (this.config.strategyRevision !== decision.strategyRevision) {
+                            throw new Error('规则已更新，请重新开始');
+                        }
+                        Object.assign(metadata, {
+                            decisionId: decision.decisionId, score: decision.score, resumeIndex: decision.resumeIndex,
+                        });
+                        this.logger.add(`${company || '公司未知'} · ${title} · ${decision.score} 分`);
+                        await log({action: 'job_decision_consumed'});
+                        if (decision.blocked) {
+                            this.logger.add('命中排除规则，已跳过');
+                            return log({action: 'greet_blocked', reason: decision.reason});
+                        }
+                        if (decision.score < OPTIONS.thread) {
+                            return log({action: 'job_below_threshold', threshold: OPTIONS.thread});
+                        }
+                        if (decision.companyMissing || !isUsableCompanyName(company)) {
+                            this.logger.add('公司信息不完整，需人工核对');
+                            return log({action: 'job_requires_review', reason: decision.reason});
+                        }
+                        if (!liveMode(this.config)) {
+                            this.logger.add('已记录推荐结果，未发送');
+                            return log({action: 'job_screened_only', threshold: OPTIONS.thread, reason: decision.reason});
+                        }
+                        const stopGreeting = reason => {
+                            this.logger.add(`${reason}，未发送`);
+                            return log({action: 'greet_blocked', reason});
+                        };
+                        if (!canGreet(this.config, job, decision)) return stopGreeting('岗位未获发送许可');
+                        if (!jobInfo.contactAvailable) return stopGreeting('未识别到有效的立即沟通按钮');
+
+                        const sendThroughBossApi = async () => {
+                            await log({action: 'greet_queued'});
+                            // 在跨标签页锁内、真正发起沟通前再向控制台确认。暂停后恢复须重新确认。
+                            let plan, pauseCount;
+                            do {
+                                await this.waitIfPaused();
+                                pauseCount = this.pauseCount;
+                                plan = await api.request('/api/execution/plan', {platform: 'boss', job, decision});
+                            } while (pauseCount !== this.pauseCount || this.pausePromise);
+                            if (plan?.blockedBy === 'strategy_changed') throw new Error('规则已更新，请重新开始');
+                            if (!greetingAuthorized(plan)) return stopGreeting('控制台已阻止本次沟通');
+                            verifySearch(keyword);
+                            if (this.history.has(href)) return log({action: 'greet_duplicate_blocked'});
+                            // 与其他平台一致，仅在真实尝试前写入跨次去重，避免响应丢失后重复发送。
+                            this.history.remember(href);
+                            try {
+                                const response = await fetch(jobInfo.addUrl);
+                                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                                const result = await response.json();
+                                if (result?.code !== 0) throw new Error(result?.message || '平台未确认沟通成功');
+                            } catch (error) {
+                                this.logger.add(`沟通未确认，请在 BOSS 直聘检查结果：${error.message}`);
+                                return log({action: 'greet_api_failed', reason: error.message});
+                            }
+                            this.logger.add('平台已确认首次沟通成功');
+                            await log({action: 'greet_api_succeeded'});
+                            if (OPTIONS.openChatViewAfterGreet) {
+                                const view = window.open(jobInfo.chatUrl, this.targets.chatView);
+                                await log({action: view ? 'chat_view_opened' : 'chat_view_blocked'});
+                            }
+                        };
+
+                        await this.waitIfPaused();
+                        if (navigator.locks?.request) {
+                            return navigator.locks.request(`goodJobs:greet:${jobKey(href)}`, {ifAvailable: true},
+                                lock => lock ? sendThroughBossApi() : log({action: 'greet_duplicate_blocked'}));
+                        }
+                        return sendThroughBossApi();
+                    }
+                }
+
+                if (typeof module !== 'undefined' && module.exports) {
+                    module.exports = {
+                        createKeywordBudget, extractBossCardCompany, readBossDetail, withCardCompany,
+                        requestBossDetail, respondToDetailRequest, Zhipin, JobHistory,
+                    };
+                    return;
+                }
+
+                const goodjobs = new Zhipin().run();
+            })();
+        } else if (['zhaopin.com', '51job.com', 'yingjiesheng.com'].some(
+            domain => host === domain || host.endsWith('.' + domain)
+        )) {
+            (function () {
+                'use strict';
+                function keywordRemaining(state, limit) {
+                    const used = Number(state.keywordProcessed?.[state.keywordIndex] || 0);
+                    return Math.max(0, Math.max(1, Number(limit) || 20) - used);
+                }
+                function recordKeywordView(state) {
+                    const index = Number(state.keywordIndex || 0);
+                    return {
+                        ...state,
+                        totalProcessed: Number(state.totalProcessed || 0) + 1,
+                        keywordProcessed: {
+                            ...(state.keywordProcessed || {}),
+                            [index]: Number(state.keywordProcessed?.[index] || 0) + 1,
+                        },
+                    };
+                }
+                const normalizeIdentity = value => String(value || '').normalize('NFKC').toLowerCase().replace(/[\s（）()【】\[\]·•…⋯，,。.!！?？/\\_-]/g, '');
+                function match51Job(card, jobs) {
+                    if (!/^\d+$/.test(card.externalId)) return;
+                    return jobs.find(item => item.externalId === card.externalId);
+                }
+                function is51JobDescription(value) {
+                    const text = String(value || '').trim();
+                    return text.length >= 40 && text.length <= 30000
+                        && !/热门城市[\s\S]*?(?:热门职位|推荐职位|友情链接)|职场文库[\s\S]*?简历模板|友情链接[\s\S]*?关于我们/.test(text);
+                }
+                function hasFull51JobDetail(job) {
+                    return ['search_api', 'detail_page', 'detail_cache'].includes(job.detailSource) && is51JobDescription(job.detail);
+                }
+                if (typeof module !== 'undefined' && module.exports) {
+                    module.exports = {keywordRemaining, recordKeywordView, match51Job, hasFull51JobDetail};
+                    return;
+                }
+                if (window.top !== window.self) return;
+
+                const SERVER = 'http://127.0.0.1:8000';
+                const SCRIPT_VERSION = '2026-12-16.4';
+                const APPLICATION_REQUEST_KEY = 'resumeAgent:platformTest:applicationRequest';
+                const APPLICATION_RESPONSE_KEY = 'resumeAgent:platformTest:applicationResponse';
+                const LOG_KEY_PREFIX = 'resumeAgent:platformTest:logs:';
+                const DEFAULT_MAX_JOBS_PER_KEYWORD = 20;
+                const MANUAL_FILTER_WAIT_MS = 10000;
+                const MAX_LOG_LINES = 250;
+                const INSTANCE_ID = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+                const isCampusHost = /^(xy|campus|young)\.51job\.com$/i.test(location.hostname)
+                    || /(^|\.)yingjiesheng\.com$/i.test(location.hostname);
+                const platform = location.hostname.includes('zhaopin.com') ? 'zhaopin' : isCampusHost ? 'job51_campus' : 'job51';
+                // 同一个 Tampermonkey 脚本在所有域名共享存储。平台之间不得共用进度或详情请求。
+                const RUN_STATE_KEY = `resumeAgent:platformTest:runState:${platform}`;
+                const detailSuffix = platform === 'zhaopin' ? ':zhaopin' : '';
+                const DETAIL_REQUEST_KEY = 'resumeAgent:platformTest:detailRequest' + detailSuffix;
+                const DETAIL_RESPONSE_KEY = 'resumeAgent:platformTest:detailResponse' + detailSuffix;
+                const LIVE_ATTEMPTS_KEY = `resumeAgent:liveAttempts:${platform}`;
+                const LIVE_ATTEMPTS_CONTROL_KEY = `resumeAgent:liveAttemptsControl:${platform}`;
+                const LIVE_ATTEMPT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+                const invalidCompanies = new Set(['', '公司', '公司信息', '企业', '企业信息', '查看公司', '所属公司']);
+
+                const definitions = {
+                    zhaopin: {
+                        name: '智联招聘',
+                        cards: ['.job-card', '.joblist-box__item', '[class*="joblist-box__item"]', '[class*="job-list-item"]', '[class*="jobList"] [class*="item"]', '[class*="job-list"] [class*="item"]', '[role="listitem"]'],
+                        title: ['.job-card__name', '.job-card__title-main', '.job-card__title-row', '.iteminfo__line1__jobname__name', '[class*="jobname"]', '[class*="job-name"]', '[ka^="search-list_job_"]', 'a[href*="jobdetail"]'],
+                        company: ['.job-card__company-name', '.job-card__company-name--link', '.iteminfo__line1__compname__name', '[class*="compname"]', '[ka^="search-list_company_"]', '.company-name', '[class*="companyName"]', 'a[href*="company"]'],
+                        salary: ['.job-card__salary', '[class*="salary"]', '.salary'],
+                        link: ['a[href*="jobdetail"]', 'a[ka^="search-list_job_"]', 'a[href*="jobs.zhaopin.com"]', 'a[href*="/job/"]'],
+                        loginMarkers: ['[class*="user-info"]', '[class*="avatar"]', 'a[href*="resume"]'],
+                        loggedOutMarkers: ['a[href*="login"]', 'button[class*="login"]'],
+                        detailTitle: ['.job-detail-summary__title-text', '.job-detail-summary__title', 'h1', '[class*="job-title"]', '[class*="jobName"]'],
+                        detailCompany: ['.job-detail-summary__company-name', '.job-company-info__name', 'a[href*="company.zhaopin.com"]', '[class*="company-name"]', '[class*="companyName"]'],
+                        detailSalary: ['.job-detail-summary__salary', '[class*="salary"]'],
+                        detailBody: ['.job-detail-modules__detail .job-detail-card__body', '[class*="jobDescription"]', '.describtion'],
+                    },
+                    job51: {
+                        name: '前程无忧',
+                        cards: ['.joblist-item', '[class*="joblist-item"]', '[class*="job-list-item"]'],
+                        title: ['.jname', '[class*="jobname"]', '[class*="job-name"]'],
+                        company: ['.cname', 'a.comp', '[class*="company-name"]', '[class*="companyName"]'],
+                        salary: ['.sal', '[class*="salary"]'],
+                        link: ['a[href*="jobs.51job.com/"][href*=".html"]:not([href*="/all/co"])', '.jname a[href*=".html"]'],
+                        searchInputs: ['input[placeholder*="职位"]', 'input[placeholder*="关键字"]', 'input[placeholder*="搜索"]', '#keywordInput'],
+                        searchButtons: ['button[class*="search"]', '[class*="search-btn"]', '.search_button'],
+                        loginMarkers: ['[class*="user-name"]', '[class*="avatar"]', 'a[href*="resume"]'],
+                        loggedOutMarkers: ['a[href*="login"]', '[class*="login"]'],
+                        detailTitle: ['.tHeader .cn h1', '.cn h1', '.job-detail-header .jname', '[class*="job-name"]', '[class*="jobName"]'],
+                        detailCompany: ['.cname', '.com_name', '.cn p.cname', 'a[href*=".51job.com"][class*="company"]'],
+                        detailSalary: ['.sal', '.cn strong', '[class*="salary"]'],
+                        detailBody: ['.job_msg', '.bmsg.job_msg', '[class*="job-detail"]', '[class*="description"]'],
+                    },
+                };
+                const definition = definitions[platform];
+                const LOG_KEY = `${LOG_KEY_PREFIX}${platform}`;
+                const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+                const clean = value => String(value || '').replace(/\s+/g, ' ').trim();
+                const visible = element => !!element && element.getClientRects().length > 0;
+                const gmGet = (key, fallback = null) => Promise.resolve(GM_getValue(key, fallback));
+                const gmSet = (key, value) => Promise.resolve(GM_setValue(key, value));
+                const gmDelete = key => Promise.resolve(GM_deleteValue(key));
+
+                const firstElement = (root, selectors, onlyVisible = false) => {
+                    for (const selector of selectors) {
+                        if (root instanceof Element && root.matches(selector) && (!onlyVisible || visible(root))) return root;
+                        const elements = Array.from(root.querySelectorAll(selector));
+                        const element = onlyVisible ? elements.find(visible) : elements[0];
+                        if (element) return element;
+                    }
+                    return null;
+                };
+                const firstText = (root, selectors) => {
+                    const element = firstElement(root, selectors);
+                    return clean(element?.getAttribute('title') || element?.innerText || element?.textContent);
+                };
+                const firstHref = (root, selectors) => {
+                    const element = firstElement(root, selectors);
+                    return element?.href || element?.closest('a')?.href || '';
+                };
+                const structuredJob = () => {
+                    const findJobPosting = value => {
+                        if (!value || typeof value !== 'object') return null;
+                        if (value['@type'] === 'JobPosting' || (Array.isArray(value['@type']) && value['@type'].includes('JobPosting'))) return value;
+                        if (Array.isArray(value)) {
+                            for (const item of value) {
+                                const found = findJobPosting(item);
+                                if (found) return found;
+                            }
+                            return null;
+                        }
+                        for (const key of ['@graph', 'mainEntity', 'itemListElement']) {
+                            const found = findJobPosting(value[key]);
+                            if (found) return found;
+                        }
+                        return null;
+                    };
+                    for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+                        try {
+                            const parsed = JSON.parse(script.textContent || '{}');
+                            const job = findJobPosting(parsed);
+                            if (job) return job;
+                        } catch (error) {
+                            // 非标准 JSON-LD 继续使用 DOM 兜底。
+                        }
+                    }
+                    return {};
+                };
+                const htmlToText = value => {
+                    const container = document.createElement('div');
+                    container.innerHTML = String(value || '');
+                    return clean(container.innerText || container.textContent);
+                };
+                const detailBodyText = () => {
+                    if (platform === 'job51') {
+                        const structuredDescription = htmlToText(structuredJob()?.description);
+                        const candidates = [];
+                        if (is51JobDescription(structuredDescription)) candidates.push({text: structuredDescription, priority: 6});
+                        for (const [selectorIndex, selector] of definition.detailBody.entries()) {
+                            for (const element of document.querySelectorAll(selector)) {
+                                const text = clean(element.innerText || element.textContent);
+                                if (!is51JobDescription(text)) continue;
+                                candidates.push({text, priority: definition.detailBody.length - selectorIndex});
+                            }
+                        }
+                        candidates.sort((left, right) => {
+                            const leftPreferred = /职位描述|岗位职责|任职要求|工作内容|职位要求/.test(left.text);
+                            const rightPreferred = /职位描述|岗位职责|任职要求|工作内容|职位要求/.test(right.text);
+                            return Number(rightPreferred) - Number(leftPreferred)
+                                || right.priority - left.priority
+                                || right.text.length - left.text.length;
+                        });
+                        return candidates[0]?.text || '';
+                    }
+                    if (platform !== 'zhaopin') return firstText(document, definition.detailBody);
+                    // 右栏还包含公司介绍、发布者和工作地址，不能把最长的一块当成 JD。
+                    const candidates = [];
+                    for (const card of document.querySelectorAll('.job-detail-card')) {
+                        if (!visible(card) || card.matches('.job-company-info-card') || card.querySelector('.job-company-info,.job-detail-publisher')) continue;
+                        const title = firstText(card, ['.job-detail-card__title', '.job-detail-card__header']);
+                        if (!/职位描述|职位详情|岗位职责|任职要求|岗位要求|工作内容|职位要求|职位职责|岗位描述/.test(title)) continue;
+                        const body = firstElement(card, ['.job-detail-card__body'], true);
+                        if (body) candidates.push(clean(body.innerText || body.textContent));
+                    }
+                    if (candidates.length) return [...new Set(candidates)].join('\n');
+                    const body = firstElement(document, definition.detailBody, true);
+                    return clean(body?.innerText || body?.textContent);
+                };
+                const normalizeCompany = value => {
+                    const company = clean(value).replace(/^(公司名称|所属公司)[：:]?\s*/, '');
+                    return invalidCompanies.has(company) ? '' : company;
+                };
+                const validJobTitle = value => {
+                    const title = clean(value);
+                    if (!title || title.length > 160) return '';
+                    if (/^(APP下载|下载APP|职位搜索|招聘信息|前程无忧|招聘网|找工作|找不到该页)$/i.test(title)) return '';
+                    return title;
+                };
+                const validSalaryText = value => {
+                    const salary = clean(value);
+                    if (!salary) return '';
+                    if (/^(面议|薪资面议|薪资保密)$/i.test(salary)) return salary;
+                    const matched = salary.match(
+                        /\d+(?:\.\d+)?\s*(?:元|[Kk]|千|万)?\s*(?:-|–|—|~|至)\s*\d+(?:\.\d+)?\s*(?:元|[Kk]|千|万)(?:\s*\/\s*(?:天|月|年)|\s*[·x×]\s*\d+\s*薪)?/,
+                    );
+                    return matched?.[0] || '';
+                };
+                const firstSalary = (root, selectors) => {
+                    for (const selector of selectors) {
+                        for (const element of root.querySelectorAll(selector)) {
+                            const salary = validSalaryText(element.innerText || element.textContent);
+                            if (salary) return salary;
+                        }
+                    }
+                    return '';
+                };
+
+                const liveAttemptKey = job => `${normalizeIdentity(job?.company)}|${normalizeIdentity(job?.title)}`;
+                const recentLiveAttempts = attempts => (Array.isArray(attempts) ? attempts : []).filter(item => {
+                    const clickedAt = Date.parse(item?.clickedAt || '');
+                    return Number.isFinite(clickedAt) && Date.now() - clickedAt < LIVE_ATTEMPT_TTL_MS;
+                });
+                const hasLiveAttempt = async job => {
+                    const attempts = await gmGet(LIVE_ATTEMPTS_KEY, []);
+                    const recent = recentLiveAttempts(attempts);
+                    if (recent.length !== (Array.isArray(attempts) ? attempts.length : 0)) await gmSet(LIVE_ATTEMPTS_KEY, recent);
+                    return recent.some(item => item?.key === liveAttemptKey(job));
+                };
+                const rememberLiveAttempt = async (job, decision, actionLabel) => {
+                    const attempts = await gmGet(LIVE_ATTEMPTS_KEY, []);
+                    const record = {
+                        key: liveAttemptKey(job),
+                        company: job.company,
+                        title: job.title,
+                        decisionId: decision.decisionId,
+                        actionLabel,
+                        clickedAt: new Date().toISOString(),
+                    };
+                    const next = [record, ...recentLiveAttempts(attempts).filter(item => item?.key !== record.key)].slice(0, 500);
+                    await gmSet(LIVE_ATTEMPTS_KEY, next);
+                };
+                const forgetLiveAttempt = async job => {
+                    const attempts = await gmGet(LIVE_ATTEMPTS_KEY, []);
+                    const key = liveAttemptKey(job);
+                    await gmSet(LIVE_ATTEMPTS_KEY, (Array.isArray(attempts) ? attempts : []).filter(item => item?.key !== key));
+                };
+                const requestLocal = (path, method = 'GET', data = null) => new Promise((resolve, reject) => {
+                    GM_xmlhttpRequest({
+                        method,
+                        url: `${SERVER}${path}`,
+                        headers: {'Content-Type': 'application/json'},
+                        data: data === null ? undefined : JSON.stringify(data),
+                        timeout: 30000,
+                        onload: response => {
+                            if (response.status < 200 || response.status >= 300) {
+                                reject(new Error(`本机接口 ${path} 返回 ${response.status}`));
+                                return;
+                            }
+                            try { resolve(JSON.parse(response.responseText)); }
+                            catch (error) { reject(new Error(`本机接口 ${path} 返回无效 JSON`)); }
+                        },
+                        ontimeout: () => reject(new Error(`本机接口 ${path} 请求超时`)),
+                        onerror: () => reject(new Error(`无法连接本机接口 ${path}`)),
+                    });
+                });
+                const syncLiveAttemptReset = async () => {
+                    const control = await requestLocal('/api/job-history/control');
+                    const resetToken = clean(control?.resetToken);
+                    const knownToken = clean(await gmGet(LIVE_ATTEMPTS_CONTROL_KEY, ''));
+                    if (resetToken && resetToken !== knownToken) {
+                        await gmSet(LIVE_ATTEMPTS_KEY, []);
+                        await gmSet(LIVE_ATTEMPTS_CONTROL_KEY, resetToken);
+                        await addLog('已从控制台同步清空七天去重记录');
+                    }
+                };
+                const logAction = data => requestLocal('/log-action', 'POST', {platform, scene: 'platform_full_test', ...data}).catch(() => null);
+
+                const detailMatchesRequest = request => {
+                    if (!request || request.platform !== platform || !request.url) return false;
+                    if (Date.now() - Number(request.createdAt || 0) > 60000) return false;
+                    if (platform === 'job51') {
+                        const expectedId = job51IdFromUrl(request.url);
+                        return Boolean(expectedId && expectedId === job51IdFromUrl(location.href)
+                            && expectedId === String(request.externalId));
+                    }
+                    return platform === 'zhaopin' && !!request.id && location.hash === '#goodjobs-detail=' + request.id
+                        && !!zhaopinDetailUrl(request.url) && zhaopinDetailUrl(request.url) === zhaopinDetailUrl(location.href)
+                        && zhaopinIdFromUrl(request.url) === request.externalId;
+                };
+                const waitForDetail = async () => {
+                    const started = Date.now();
+                    while (Date.now() - started < 15000) {
+                        const detailText = detailBodyText();
+                        // 智联会先渲染一行 SEO 摘要，再异步加载完整 JD，不能看到摘要就立刻回传。
+                        if (detailText.length >= 120) return;
+                        if (Date.now() - started >= 5000 && (detailText || structuredJob()?.description)) return;
+                        await sleep(300);
+                    }
+                };
+                const extractDetailPage = (request, body = detailBodyText()) => {
+                    const structured = structuredJob();
+                    const structuredCompany = structured?.hiringOrganization?.name || structured?.company?.name;
+                    body ||= htmlToText(structured?.description);
+                    const extractedTitle = validJobTitle(clean(structured?.title))
+                        || validJobTitle(firstText(document, definition.detailTitle));
+                    return {
+                        requestId: request.id,
+                        platform,
+                        externalId: request.externalId,
+                        url: location.href,
+                        title: extractedTitle || request.title || '',
+                        company: normalizeCompany(firstText(document, definition.detailCompany) || structuredCompany),
+                        salary: firstSalary(document, definition.detailSalary) || validSalaryText(structured?.baseSalary?.value),
+                        detail: body,
+                        detailSource: body ? 'detail_page' : 'missing',
+                        detailLength: body.length,
+                        extractedAt: new Date().toISOString(),
+                    };
+                };
+                const read51JobDetail = request => new Promise(resolve => {
+                    let timeout;
+                    const finish = (body, detailIssue) => {
+                        observer.disconnect();
+                        clearTimeout(timeout);
+                        resolve({
+                            ...extractDetailPage(request, body),
+                            // 通用提取器会再次回退到 JSON-LD，避免把已被过滤的导航或摘要传回去。
+                            detail: body,
+                            detailLength: body.length,
+                            detailSource: body ? 'detail_page' : 'missing',
+                            detailIssue,
+                            observedTitle: clean(document.title).slice(0, 180),
+                            detailReadyState: document.readyState,
+                        });
+                    };
+                    const inspect = (deadline = false) => {
+                        const heading = `${document.title} ${firstText(document, ['h1', 'h2'])}`;
+                        if (/安全验证|访问受限|访问过于频繁|请先登录|验证提示/.test(heading)) {
+                            return finish('', 'detail_access_blocked');
+                        }
+                        const body = detailBodyText();
+                        if (is51JobDescription(body)) return finish(body, '');
+                        if (deadline) {
+                            finish(body, document.readyState === 'complete' ? 'detail_body_missing' : 'detail_page_loading');
+                        }
+                    };
+                    const observer = new MutationObserver(() => inspect());
+                    observer.observe(document, {childList: true, subtree: true, characterData: true});
+                    timeout = setTimeout(() => inspect(true), 15000);
+                    inspect();
+                });
+                const runDetailWorker = async () => {
+                    const request = await gmGet(DETAIL_REQUEST_KEY);
+                    if (!detailMatchesRequest(request)) return false;
+                    if (platform === 'job51' && location.hash !== `#goodjobs-detail=${request.id}`) return false;
+                    if (platform === 'job51') {
+                        const result = await read51JobDetail(request);
+                        if ((await gmGet(DETAIL_REQUEST_KEY))?.id === request.id) await gmSet(DETAIL_RESPONSE_KEY, result);
+                        return true;
+                    }
+                    await waitForDetail();
+                    if (!detailMatchesRequest(request) || (await gmGet(DETAIL_REQUEST_KEY))?.id !== request.id) return true;
+                    const result = {...extractDetailPage(request), url: zhaopinDetailUrl(location.href)};
+                    if (/登录|安全验证|访问受限|访问过于频繁/.test(document.title)) result.detailIssue = 'detail_access_blocked';
+                    else if (!zhaopinIdentityMatches(request, result)) result.detailIssue = 'detail_identity_mismatch';
+                    else if (result.detailLength < 40) result.detailIssue = 'detail_body_missing';
+                    await gmSet(DETAIL_RESPONSE_KEY, result);
+                    return true;
+                };
+
+                const createPanel = () => {
+                    const ctn = document.createElement('div');
+                    const btnBox = document.createElement('div');
+                    const clearBtn = document.createElement('div');
+                    const runBtn = document.createElement('div');
+                    const foldBtn = document.createElement('div');
+                    const msgList = document.createElement('div');
+                    ctn.id = 'resume-agent-platform-runner';
+                    ctn.style.cssText = 'position:fixed;bottom:16px;left:16px;width:min(380px,calc(100vw - 32px));background-color:rgba(20,30,46,.92);color:#fff;z-index:2147483647;font-size:14px;border-radius:10px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif';
+                    btnBox.style.cssText = 'width:100%;height:32px;display:flex;align-items:center;justify-content:flex-end';
+                    clearBtn.style.cssText = runBtn.style.cssText = foldBtn.style.cssText = 'width:60px;height:32px;line-height:32px;text-align:center;cursor:pointer;user-select:none';
+                    msgList.style.cssText = 'box-sizing:border-box;width:100%;height:240px;padding:2px 12px 8px;overflow-y:auto;display:flex;flex-direction:column;gap:4px';
+                    clearBtn.textContent = '清空';
+                    runBtn.textContent = '开始';
+                    foldBtn.textContent = '收起';
+                    ctn.append(btnBox, msgList);
+                    btnBox.append(clearBtn, runBtn, foldBtn);
+                    document.body.appendChild(ctn);
+                    foldBtn.addEventListener('click', () => {
+                        const expanded = foldBtn.textContent === '收起';
+                        msgList.style.height = expanded ? '32px' : '240px';
+                        foldBtn.textContent = expanded ? '展开' : '收起';
+                        msgList.scrollTop = msgList.scrollHeight;
+                    });
+                    return {ctn, clearBtn, runBtn, foldBtn, list: msgList};
+                };
+
+                let ui = null;
+                let running = false;
+                const renderLogs = lines => {
+                    ui.list.replaceChildren();
+                    for (const message of lines) {
+                        const item = document.createElement('div');
+                        item.textContent = message;
+                        ui.list.appendChild(item);
+                    }
+                    ui.list.scrollTop = ui.list.scrollHeight;
+                };
+                const addLog = async message => {
+                    const lines = await gmGet(LOG_KEY, []);
+                    const next = [...(Array.isArray(lines) ? lines : []), String(message)].slice(-MAX_LOG_LINES);
+                    await gmSet(LOG_KEY, next);
+                    if (ui) renderLogs(next);
+                };
+                const divider = () => addLog('----------------------------------------');
+                const clearLogs = async () => {
+                    await gmSet(LOG_KEY, []);
+                    renderLogs([]);
+                };
+                const setRunButton = state => {
+                    if (!ui) return;
+                    ui.runBtn.textContent = state?.active ? (state.paused ? '继续' : '暂停') : '开始';
+                };
+                const navigationType = () => {
+                    const entry = performance.getEntriesByType?.('navigation')?.[0];
+                    return entry?.type || 'navigate';
+                };
+
+                const authState = () => {
+                    if (/login|passport/i.test(location.pathname)) return '未登录';
+                    if (getCards().length) return '已进入岗位列表';
+                    if (firstElement(document, definition.loginMarkers, true)) return '已登录';
+                    return '登录状态待页面确认';
+                };
+                const findTextButton = text => Array.from(document.querySelectorAll('button,a')).find(element => visible(element) && clean(element.innerText) === text);
+                let pauseCount = 0;
+                const readState = async () => {
+                    const state = await gmGet(RUN_STATE_KEY, {});
+                    if (state?.platform !== platform) return {};
+                    // 开关单独保存，评分请求返回后的进度写入不能覆盖用户刚点的暂停。
+                    const control = await gmGet(RUN_STATE_KEY + ':pause');
+                    return control && control.startedAt === state.startedAt
+                        ? {...state, paused: control.paused}
+                        : state;
+                };
+                const saveState = async (state, {takeOver = false} = {}) => {
+                    const previous = await gmGet(RUN_STATE_KEY, {});
+                    if (!takeOver && previous.ownerId && previous.ownerId !== INSTANCE_ID) {
+                        throw new Error('运行已由新页面接管');
+                    }
+                    await gmSet(RUN_STATE_KEY, {...state, platform, updatedAt: Date.now()});
+                };
+                const canContinueNavigation = state => {
+                    if (!state.active || state.phase !== 'collect' || !state.pendingNavigation
+                        || !state.currentKeyword || !(Date.now() - state.updatedAt < 60000)) return false;
+                    const url = new URL(location.href);
+                    if (state.navigationTarget) {
+                        const target = new URL(state.navigationTarget);
+                        if (target.origin !== url.origin) return false;
+                        for (const key of ['jl', 'sl', 'jobArea', 'jobArea2', 'salary', 'workYear', 'degree', 'jobType']) {
+                            if (target.searchParams.has(key) && target.searchParams.get(key) !== url.searchParams.get(key)) return false;
+                        }
+                    }
+                    if (platform === 'zhaopin') return zhaopinSearchMatches(state.currentKeyword);
+                    return platform === 'job51' && url.origin === 'https://we.51job.com' && url.pathname === '/pc/search'
+                        && normalizeIdentity(url.searchParams.get('keyword')) === normalizeIdentity(state.currentKeyword);
+                };
+                const waitIfPaused = async () => {
+                    while (true) {
+                        const state = await readState();
+                        if (!state.active) throw new Error('运行已停止');
+                        if (state.ownerId && state.ownerId !== INSTANCE_ID) throw new Error('运行已由新页面接管');
+                        if (!state.paused) return state;
+                        await sleep(350);
+                    }
+                };
+                const isZhaopinSearchUrl = url => url.origin === 'https://www.zhaopin.com' && /^\/jobs\/?$/.test(url.pathname);
+                const zhaopinSearchMatches = keyword => {
+                    const url = new URL(location.href);
+                    const normalized = text => clean(text).normalize('NFKC').toLowerCase().replace(/\s+/g, '');
+                    return isZhaopinSearchUrl(url) && !!clean(keyword) && normalized(url.searchParams.get('kw')) === normalized(keyword);
+                };
+                const verifyZhaopinSearchPage = state => {
+                    if (!zhaopinSearchMatches(state.currentKeyword)) throw new Error('智联当前页面与本轮搜索词不一致，已停止。请重新开始搜索');
+                };
+                const applySearch = async (keyword, state) => {
+                    let next = {...state, phase: 'collect', currentKeyword: keyword, searchStartedAt: Date.now(), pendingNavigation: false};
+                    await saveState(next);
+                    await addLog(`本轮搜索关键词：${keyword}`);
+                    if (platform === 'job51') {
+                        // 前程无忧搜索按钮的站内跳转不会稳定地让用户脚本继续执行。
+                        // 直接保留城市、薪资等现有查询参数，只替换关键词并进行完整页面导航；
+                        // 新页面会从已保存的 collect 状态自动续跑。
+                        const currentUrl = new URL(location.href);
+                        const target = new URL('https://we.51job.com/pc/search');
+                        // 只继承搜索页已有的城市、薪资等筛选参数，不能继承 www/裸域名，
+                        // 否则 51job.com/pc/search 会被重定向到 /in/missing.php。
+                        if (currentUrl.pathname === '/pc/search') {
+                            for (const [name, value] of currentUrl.searchParams.entries()) {
+                                target.searchParams.append(name, value);
+                            }
+                        }
+                        for (const key of ['page', 'pageNo', 'pageIndex', 'pageNum', 'pageNumber']) target.searchParams.delete(key);
+                        target.searchParams.set('keyword', keyword);
+                        if (!target.searchParams.has('searchType')) target.searchParams.set('searchType', '2');
+                        const currentKeyword = clean(currentUrl.searchParams.get('keyword'));
+                        if (currentUrl.origin === target.origin && currentUrl.pathname === target.pathname
+                            && normalizeIdentity(currentKeyword) === normalizeIdentity(keyword)) {
+                            await addLog('当前页面已经是目标搜索词，直接扫描岗位列表');
+                            await sleep(800);
+                            return next;
+                        }
+                        next = {...next, pendingNavigation: true, navigationTarget: target.toString()};
+                        await saveState(next);
+                        await addLog('正在打开下一搜索结果页，页面加载后将自动继续');
+                        await waitIfPaused();
+                        location.assign(target.toString());
+                        // 当前文档仍可能短暂保留旧页面 DOM，必须立刻交给新页面实例接管，
+                        // 不能继续把首页推荐或上一关键词卡片当作新搜索结果。
+                        throw new Error('运行已由新页面接管');
+                    }
+                    if (platform !== 'zhaopin') throw new Error('请从招聘主站开始搜索');
+                    if (zhaopinSearchMatches(keyword)) return next;
+                    // 智联站内换词时旧卡片仍可能留在页面，完整导航后再核验 kw。
+                    const current = new URL(location.href);
+                    const target = isZhaopinSearchUrl(current) ? current : new URL('https://www.zhaopin.com/jobs');
+                    target.hash = '';
+                    for (const key of ['p', 'page', 'pageNo', 'pageIndex', 'pageNum']) target.searchParams.delete(key);
+                    target.searchParams.set('kw', keyword);
+                    await saveState({...next, pendingNavigation: true, navigationTarget: target.href});
+                    await addLog('正在打开智联搜索结果，页面加载后将自动继续');
+                    await waitIfPaused();
+                    location.assign(target.href);
+                    throw new Error('运行已由新页面接管');
+                };
+                const canonicalJobUrl = value => {
+                    if (!clean(value)) return '';
+                    try {
+                        const url = new URL(value, location.href);
+                        return `${url.origin}${url.pathname}`.replace(/\/$/, '');
+                    } catch (error) {
+                        return clean(value).split(/[?#]/)[0].replace(/\/$/, '');
+                    }
+                };
+                const zhaopinDetailUrl = value => {
+                    try {
+                        const url = new URL(value, location.href);
+                        if (!value || url.username || url.password || !/^https:\/\/(?:www|jobs|sou)\.zhaopin\.com$/.test(url.origin)) return '';
+                        if (!/^\/(?:jobdetail|job)\/[\w-]*\d[\w-]*(?:\.html?)?$/i.test(url.pathname)
+                            && !(url.hostname === 'jobs.zhaopin.com' && /^\/[\w-]*\d[\w-]*\.html?$/i.test(url.pathname))) return '';
+                        return url.origin + url.pathname;
+                    } catch {
+                        return '';
+                    }
+                };
+                const zhaopinIdFromUrl = value => zhaopinDetailUrl(value).split('/').pop().replace(/\.html?$/i, '');
+                const is51JobDetailUrl = value => {
+                    if (!clean(value)) return '';
+                    try {
+                        const url = new URL(value, location.href);
+                        if (url.origin !== 'https://jobs.51job.com' || url.username || url.password) return '';
+                        if (!/^\/[^/]+\/\d+\.html$/i.test(url.pathname) || /^\/(?:all|x)\//i.test(url.pathname)) return '';
+                        return `${url.origin}${url.pathname}`;
+                    } catch {
+                        return '';
+                    }
+                };
+                const job51IdFromUrl = value => is51JobDetailUrl(value).match(/\/(\d+)\.html$/i)?.[1] || '';
+                const is51JobCampusUrl = value => {
+                    try {
+                        const url = new URL(value, location.href);
+                        if (url.protocol !== 'https:' || url.username || url.password) return false;
+                        const hostname = url.hostname;
+                        return hostname === 'xy.51job.com'
+                            || hostname === 'campus.51job.com'
+                            || hostname === 'young.51job.com'
+                            || hostname === 'yingjiesheng.com'
+                            || hostname.endsWith('.yingjiesheng.com');
+                    } catch (error) {
+                        return false;
+                    }
+                };
+                const build51JobSearchApiUrl = (keyword, limit, pageNumber) => {
+                    const resourceEntries = Array.from(performance.getEntriesByType?.('resource') || []).reverse();
+                    const observed = resourceEntries.find(entry => {
+                        try {
+                            const url = new URL(entry.name);
+                            return url.origin === 'https://we.51job.com' && url.pathname === '/api/job/search-pc'
+                                && normalizeIdentity(url.searchParams.get('keyword')) === normalizeIdentity(keyword)
+                                && Number(url.searchParams.get('pageNum') || 1) === pageNumber;
+                        }
+                        catch (error) { return false; }
+                    });
+                    const url = observed
+                        ? new URL(observed.name)
+                        : new URL('https://we.51job.com/api/job/search-pc');
+                    if (observed) {
+                        url.searchParams.set('timestamp', String(Date.now()));
+                        return url.toString();
+                    }
+                    const pageUrl = new URL(location.href);
+                    const filterNames = [
+                        'jobArea', 'jobArea2', 'landmark', 'metro', 'salary', 'workYear',
+                        'degree', 'companyType', 'companySize', 'jobType', 'issueDate',
+                        'industry', 'function', 'sortType',
+                    ];
+                    for (const name of filterNames) {
+                        if (pageUrl.searchParams.has(name)) url.searchParams.set(name, pageUrl.searchParams.get(name) || '');
+                        else if (!url.searchParams.has(name)) url.searchParams.set(name, name === 'jobArea' ? '000000' : '');
+                    }
+                    url.searchParams.set('api_key', '51job');
+                    url.searchParams.set('timestamp', String(Date.now()));
+                    url.searchParams.set('keyword', keyword);
+                    url.searchParams.set('searchType', pageUrl.searchParams.get('searchType') || '2');
+                    url.searchParams.set('pageNum', String(pageNumber));
+                    url.searchParams.set('pageSize', String(Math.max(1, Math.min(Math.max(Number(limit) || 20, 20), 50))));
+                    url.searchParams.set('source', '1');
+                    url.searchParams.set('scene', '7');
+                    return url.toString();
+                };
+                const fetch51JobSearchApi = async (keyword, limit, pageNumber) => {
+                    if (platform !== 'job51') return [];
+                    const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+                    const apiUrl = build51JobSearchApiUrl(keyword, limit, pageNumber);
+                    const response = await pageWindow.fetch(apiUrl, {
+                        method: 'GET',
+                        credentials: 'include',
+                        signal: pageWindow.AbortSignal?.timeout?.(8000),
+                        headers: {Accept: 'application/json'},
+                    });
+                    const text = await response.text();
+                    const accessBlocked = message => /安全验证|访问过于频繁|请先登录|登录已失效/.test(message);
+                    const stopForAccess = () => {
+                        const error = new Error('前程无忧限制访问，请检查登录和验证状态，稍后重试');
+                        error.accessBlocked = true;
+                        throw error;
+                    };
+                    if ([401, 403, 429].includes(response.status)
+                        || (text.trim().startsWith('<') && accessBlocked(text))) stopForAccess();
+                    if (!response.ok) throw new Error(`搜索接口返回 HTTP ${response.status}`);
+                    if (text.trim().startsWith('<')) throw new Error('搜索接口未返回职位数据');
+                    let data;
+                    try { data = JSON.parse(text); }
+                    catch (error) { throw new Error('搜索接口没有返回有效 JSON'); }
+                    if (data?.status !== '1' && data?.status !== 1) {
+                        if (accessBlocked(data?.message)) stopForAccess();
+                        throw new Error(`搜索接口返回失败：${clean(data?.message) || 'unknown'}`);
+                    }
+                    const items = Array.isArray(data?.resultbody?.job?.items) ? data.resultbody.job.items : [];
+                    return items.map(item => {
+                        const externalId = String(item?.jobId || '');
+                        const detail = htmlToText(item?.jobDescribe);
+                        const suppliedUrl = [item?.jobHref, item?.jobUrl, item?.jobDetailUrl, item?.detailUrl, item?.href]
+                            .map(is51JobDetailUrl).find(url => url && job51IdFromUrl(url) === externalId);
+                        return {
+                            externalId,
+                            url: suppliedUrl || '',
+                            company: normalizeCompany(item?.fullCompanyName || item?.companyName),
+                            salary: validSalaryText(item?.provideSalaryString),
+                            detail,
+                            detailSource: is51JobDescription(detail) ? 'search_api' : 'search_api_summary',
+                            detailLength: detail.length,
+                        };
+                    }).filter(job => /^\d+$/.test(job.externalId));
+                };
+                const fallbackCardsFromJobLinks = () => {
+                    const selectors = platform === 'zhaopin'
+                        ? 'a[href*="jobdetail"],a[href*="jobs.zhaopin.com"],a[href*="/job/"]'
+                        : 'a[href*="jobs.51job.com/"][href*=".html"]:not([href*="/all/co"])';
+                    const links = Array.from(document.querySelectorAll(selectors)).filter(visible);
+                    const cards = [];
+                    const seenHrefs = new Set();
+                    for (const link of links) {
+                        const href = canonicalJobUrl(link.href || '');
+                        if (!href || seenHrefs.has(href)) continue;
+                        if (platform === 'zhaopin' && (!zhaopinDetailUrl(href) || link.closest('.job-detail-view-more,.job-detail-modules'))) continue;
+                        if (platform === 'job51' && !/\/\d+\.html$/i.test(new URL(href).pathname)) continue;
+                        seenHrefs.add(href);
+                        if (platform === 'job51') {
+                            const ancestors = [link, link.parentElement, link.parentElement?.parentElement,
+                                link.parentElement?.parentElement?.parentElement, link.parentElement?.parentElement?.parentElement?.parentElement]
+                                .filter(Boolean);
+                            const completeCard = ancestors.find(element => (
+                                firstText(element, definition.title) && firstText(element, definition.company)
+                            ));
+                            cards.push(completeCard || link);
+                        } else {
+                            // 链接本身就是可靠的最小岗位单元；公司等信息可由详情页补齐。
+                            cards.push(link);
+                        }
+                    }
+                    return cards;
+                };
+                const dedupeJobCards = cards => {
+                    const selected = new Map();
+                    for (const card of cards) {
+                        const url = canonicalJobUrl(firstHref(card, definition.link));
+                        const title = firstText(card, definition.title)
+                            || (card.matches?.('a') ? clean(card.innerText || card.textContent) : '');
+                        const company = normalizeCompany(firstText(card, definition.company));
+                        const salaryKey = platform === 'zhaopin' ? '|' + firstSalary(card, definition.salary) : '';
+                        const key = url || `${normalizeIdentity(title)}|${normalizeIdentity(company)}${salaryKey}`;
+                        if (!key) continue;
+                        const existing = selected.get(key);
+                        const quality = (title ? 2 : 0) + (company ? 4 : 0) + Math.min(2, clean(card.innerText || card.textContent).length / 200);
+                        if (!existing || quality > existing.quality) selected.set(key, {card, quality});
+                    }
+                    return Array.from(selected.values(), item => item.card);
+                };
+                function getCards() {
+                    if (platform === 'job51') {
+                        // 前程无忧新版主搜索结果是无链接的 .joblist-item；带 jobs.51job.com
+                        // 链接的是右侧推荐区，不能作为主列表，否则会把公共区域误判为职位详情。
+                        return Array.from(document.querySelectorAll('.joblist-item')).filter(card => (
+                            visible(card) && firstText(card, definition.title)
+                        ));
+                    }
+                    let best = [];
+                    for (const selector of definition.cards) {
+                        const cards = Array.from(document.querySelectorAll(selector)).filter(card => (
+                            visible(card) && !(platform === 'zhaopin' && card.closest('.job-detail-modules'))
+                            && (firstHref(card, definition.link) || firstText(card, definition.title))
+                        ));
+                        if (cards.length > best.length) best = cards;
+                        if (platform === 'zhaopin' && selector === '.job-card' && cards.length) return dedupeJobCards(cards);
+                    }
+                    const linkCards = fallbackCardsFromJobLinks();
+                    const candidates = best.length ? best : linkCards;
+                    return dedupeJobCards(candidates);
+                }
+                const elementSignature = element => {
+                    if (!element) return '';
+                    const classes = String(element.className || '').split(/\s+/).filter(Boolean).slice(0, 4).join('.');
+                    return `${element.tagName.toLowerCase()}${element.id ? `#${element.id}` : ''}${classes ? `.${classes}` : ''}`;
+                };
+                const collectListDiagnostics = () => {
+                    const linkSelector = platform === 'zhaopin'
+                        ? 'a[href*="jobdetail"],a[href*="jobs.zhaopin.com"],a[href*="/job/"]'
+                        : 'a[href*="jobs.51job.com/"][href*=".html"]:not([href*="/all/co"])';
+                    const links = Array.from(document.querySelectorAll(linkSelector)).filter(visible);
+                    return {
+                        path: location.pathname,
+                        title: clean(document.title),
+                        selectorCounts: definition.cards.map(selector => ({selector, count: document.querySelectorAll(selector).length})),
+                        visibleJobLinkCount: links.length,
+                        linkSamples: links.slice(0, 8).map(link => ({
+                            text: clean(link.innerText || link.textContent).slice(0, 100),
+                            path: (() => { try { return new URL(link.href).pathname; } catch (error) { return ''; } })(),
+                            ancestry: [link, link.parentElement, link.parentElement?.parentElement, link.parentElement?.parentElement?.parentElement]
+                                .filter(Boolean).map(elementSignature),
+                        })),
+                    };
+                };
+                const collectStructureDiagnostics = () => {
+                    const root = document.querySelector('main') || document.body;
+                    const groups = new Map();
+                    const jobLikePattern = /(\d+(?:\.\d+)?\s*[-~—至]\s*\d+(?:\.\d+)?\s*(?:k|K|千|万|元)|面议|经验不限|学历|招聘)/;
+                    const sanitizeSample = value => clean(value)
+                        .replace(/1[3-9]\d{9}/g, '[手机号已隐藏]')
+                        .replace(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/g, '[邮箱已隐藏]');
+                    const elements = Array.from(root.querySelectorAll('*')).filter(visible).slice(0, 10000);
+                    for (const element of elements) {
+                        const text = clean(element.innerText || element.textContent);
+                        if (text.length < 8 || text.length > 1200 || !jobLikePattern.test(text)) continue;
+                        const signature = elementSignature(element);
+                        if (!signature || signature === 'div' || signature === 'span') continue;
+                        const item = groups.get(signature) || {signature, count: 0, samples: [], dataAttributes: new Set()};
+                        item.count += 1;
+                        if (item.samples.length < 3) item.samples.push(sanitizeSample(text).slice(0, 180));
+                        for (const name of element.getAttributeNames?.() || []) {
+                            if (name.startsWith('data-')) item.dataAttributes.add(name);
+                        }
+                        groups.set(signature, item);
+                    }
+                    const repeatedStructures = Array.from(groups.values())
+                        .filter(item => item.count >= 2)
+                        .sort((left, right) => right.count - left.count)
+                        .slice(0, 30)
+                        .map(item => ({...item, dataAttributes: Array.from(item.dataAttributes).slice(0, 12)}));
+                    const resourcePaths = [];
+                    const seenResources = new Set();
+                    for (const entry of performance.getEntriesByType?.('resource') || []) {
+                        try {
+                            const url = new URL(entry.name);
+                            const safePath = `${url.origin}${url.pathname}`;
+                            if (!/(job|position|search|recommend|sou|api)/i.test(safePath) || seenResources.has(safePath)) continue;
+                            seenResources.add(safePath);
+                            resourcePaths.push({path: safePath, type: entry.initiatorType || ''});
+                        } catch (error) {
+                            // 忽略浏览器内部或无效资源地址。
+                        }
+                        if (resourcePaths.length >= 50) break;
+                    }
+                    const nextData = window.__NEXT_DATA__;
+                    return {
+                        path: location.pathname,
+                        elementCount: elements.length,
+                        repeatedStructures,
+                        resourcePaths,
+                        frameworkState: nextData ? {
+                            nextDataPresent: true,
+                            page: nextData.page || '',
+                            topLevelKeys: Object.keys(nextData).slice(0, 20),
+                            propsKeys: Object.keys(nextData.props || {}).slice(0, 20),
+                        } : {nextDataPresent: false},
+                    };
+                };
+                const pageDiagnostics = () => {
+                    const jobLinkSelector = platform === 'zhaopin'
+                        ? 'a[href*="jobdetail"],a[href*="jobs.zhaopin.com"],a[href*="/job/"]'
+                        : 'a[href*="jobs.51job.com/"][href*=".html"]:not([href*="/all/co"])';
+                    return `地址=${location.pathname}｜候选职位链接=${document.querySelectorAll(jobLinkSelector).length}｜页面标题=${clean(document.title)}`;
+                };
+                const loadCards = async targetCount => {
+                    let cards = getCards();
+                    let stableRounds = 0;
+                    for (let round = 0; round < 24; round += 1) {
+                        await waitIfPaused();
+                        if (cards.length >= targetCount || stableRounds >= 3) break;
+                        const previousCount = cards.length;
+                        window.scrollBy({top: Math.max(500, window.innerHeight * 0.8), behavior: 'smooth'});
+                        await sleep(650);
+                        cards = getCards();
+                        stableRounds = cards.length > previousCount ? 0 : stableRounds + 1;
+                    }
+                    return cards;
+                };
+                const advanceResultsPage = async state => {
+                    if (Number(state.pageAdvanceCount || 0) >= 50) return false;
+                    const candidate = firstElement(document, [
+                        '.ant-pagination-next:not(.ant-pagination-disabled) button',
+                        '.pagination .next:not(.disabled) a',
+                        '.pager .next:not(.disabled) a',
+                        'button[aria-label*="下一页"]',
+                        'a[rel="next"]',
+                    ], true);
+                    const button = candidate || findTextButton('下一页');
+                    if (!button || button.disabled || button.getAttribute?.('aria-disabled') === 'true'
+                        || /disabled/.test(String(button.className || button.parentElement?.className || ''))) return false;
+                    const signature = () => getCards().slice(0, 3).map(card =>
+                        `${firstHref(card, definition.link)}|${firstText(card, definition.title)}`).join('\n');
+                    const beforeCards = signature();
+                    await waitIfPaused();
+                    const next = {...state, pageAdvanceCount: Number(state.pageAdvanceCount || 0) + 1};
+                    await saveState({...next, pendingNavigation: true});
+                    button.click();
+                    for (let attempt = 0; attempt < 12; attempt += 1) {
+                        await sleep(300);
+                        const afterCards = signature();
+                        if (afterCards && afterCards !== beforeCards) {
+                            await saveState({...next, pendingNavigation: false});
+                            await addLog(`当前搜索词尚未达到查看额度，继续下一页`);
+                            // 站内翻页先等卡片变化，避免地址已经改变时重复处理旧卡片。
+                            setTimeout(() => runEngine(), 0);
+                            return true;
+                        }
+                    }
+                    await saveState({...state, pendingNavigation: false});
+                    await addLog('点击下一页后未识别到页面变化，结束当前搜索词');
+                    return false;
+                };
+                const capture51JobTitleNavigation = async titleTarget => {
+                    if (!titleTarget) return '';
+                    // 内置浏览器隔离了网页的 window.open，不能可靠截获无链接标题的跳转。
+                    if (typeof readEmbeddedJob51Props === 'function') return '';
+                    const anchor = titleTarget.closest?.('a[href]');
+                    // 有些标题以空链接占位，真实地址由点击处理器异步设置。不要跟随其他站点链接。
+                    const href = clean(anchor?.getAttribute('href'));
+                    if (href && !/^(?:#|javascript:\s*(?:void\s*\(0\))?;?)$/i.test(href)) return '';
+                    const preventNavigation = event => event.preventDefault();
+                    const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+                    const originalOpen = pageWindow.open;
+                    let acceptUrl;
+                    const destination = new Promise(resolve => { acceptUrl = resolve; });
+                    let timer;
+                    const capture = value => {
+                        if (is51JobDetailUrl(value) || is51JobCampusUrl(value)) {
+                            acceptUrl(new URL(value, location.href).href);
+                        }
+                    };
+                    const popupLocation = {assign: capture, replace: capture};
+                    Object.defineProperty(popupLocation, 'href', {get: () => '', set: capture});
+                    const popup = {closed: false, focus() {}, close() { this.closed = true; }};
+                    Object.defineProperty(popup, 'location', {get: () => popupLocation, set: capture});
+                    const captureOpen = url => {
+                        capture(url);
+                        return popup;
+                    };
+                    const restoreOpen = () => {
+                        if (pageWindow.open === captureOpen) pageWindow.open = originalOpen;
+                    };
+                    const releaseForUserClick = event => {
+                        if (!event.isTrusted) return;
+                        restoreOpen();
+                        acceptUrl('');
+                    };
+                    try {
+                        pageWindow.open = captureOpen;
+                        if (pageWindow.open !== captureOpen) return '';
+                        document.addEventListener('click', releaseForUserClick, true);
+                        anchor?.addEventListener('click', preventNavigation);
+                        timer = setTimeout(() => acceptUrl(''), 900);
+                        titleTarget.click();
+                        return await destination;
+                    } catch {
+                        return '';
+                    } finally {
+                        // 校招链接可能在点击回调异步完成后才打开。
+                        restoreOpen();
+                        document.removeEventListener('click', releaseForUserClick, true);
+                        anchor?.removeEventListener('click', preventNavigation);
+                        clearTimeout(timer);
+                    }
+                };
+
+                const read51JobCardIdentity = (card, title, company, salary) => {
+                    const wrapper = card.querySelector('.joblist-item-jobname');
+                    const titleTarget = wrapper?.querySelector('.jname') || wrapper || card.querySelector('.jname');
+                    const row = card.querySelector('.joblist-item-job');
+                    const links = [titleTarget?.closest?.('a[href]')?.href, wrapper?.querySelector('a[href]')?.href,
+                        titleTarget?.querySelector?.('a[href]')?.href];
+                    const ids = new Set();
+                    const collectId = value => {
+                        if (/^\d+$/.test(value || '')) ids.add(String(value));
+                    };
+                    for (const node of card.querySelectorAll('[data-jobid],[data-job-id]')) {
+                        collectId(node.getAttribute('data-jobid') || node.getAttribute('data-job-id'));
+                    }
+                    for (const element of [titleTarget, wrapper, row, card].filter(Boolean)) {
+                        collectId(element.getAttribute('data-jobid'));
+                        collectId(element.getAttribute('data-job-id'));
+                        for (const attr of ['href', 'data-href', 'data-url', 'data-job-url', 'data-link']) {
+                            links.push(element.getAttribute(attr));
+                        }
+                    }
+                    // 只看当前行绑定的单个岗位，不按搜索接口顺序或同名职位猜测 ID。
+                    for (const element of [row, card].filter(Boolean)) {
+                        const props = element.__vueParentComponent?.props || element.__vue__?.$props
+                            || (typeof readEmbeddedJob51Props === 'function' ? readEmbeddedJob51Props(element) : null);
+                        if (!props) continue;
+                        for (const item of [props, props.job, props.jobInfo, props.jobData, props.item, props.data]) {
+                            if (!item?.jobId || !title || normalizeIdentity(item.jobName) !== normalizeIdentity(title)) continue;
+                            const companies = [item.companyName, item.fullCompanyName].filter(Boolean).map(normalizeIdentity);
+                            if (company && companies.length && !companies.includes(normalizeIdentity(company))) continue;
+                            const offered = validSalaryText(item.provideSalaryString);
+                            if (salary && offered && salary !== offered) continue;
+                            collectId(item.jobId);
+                            links.push(item.jobHref, item.jobUrl, item.jobDetailUrl);
+                        }
+                    }
+                    for (const link of card.querySelectorAll('a[href]')) {
+                        if (title && normalizeIdentity(link.innerText || link.textContent) === normalizeIdentity(title)) links.push(link.href);
+                    }
+                    const target = links.find(value => value && (is51JobDetailUrl(value) || is51JobCampusUrl(value)));
+                    for (const link of links) collectId(job51IdFromUrl(link));
+                    return {titleTarget, target, id: [...ids][0], conflict: ids.size > 1};
+                };
+                const capture51JobDetailUrl = async identity => {
+                    if (identity.conflict) return '';
+                    return identity.target || await capture51JobTitleNavigation(identity.titleTarget);
+                };
+
+                const extractCard = async (card, index) => {
+                    const title = firstText(card, definition.title)
+                        || (card.matches?.('a') ? clean(card.innerText || card.textContent) : '');
+                    const company = normalizeCompany(firstText(card, definition.company));
+                    const salary = firstSalary(card, definition.salary)
+                        || (platform === 'job51' ? validSalaryText(card.innerText || card.textContent) : '');
+                    let url = '';
+                    let externalId = `${platform}-${index}`;
+                    let externalCampusUrl = '';
+                    if (platform === 'job51') {
+                        const identity = read51JobCardIdentity(card, title, company, salary);
+                        const target = await capture51JobDetailUrl(identity);
+                        url = is51JobDetailUrl(target);
+                        const linkId = job51IdFromUrl(url);
+                        if (identity.conflict || (linkId && identity.id && linkId !== identity.id)) {
+                            url = '';
+                        } else if (target && is51JobCampusUrl(target)) {
+                            externalCampusUrl = canonicalJobUrl(target);
+                        } else {
+                            externalId = linkId || identity.id || externalId;
+                        }
+                    } else if (platform === 'zhaopin') {
+                        url = zhaopinDetailUrl(firstHref(card, definition.link));
+                        externalId = zhaopinIdFromUrl(url) || externalId;
+                    } else {
+                        url = canonicalJobUrl(firstHref(card, definition.link));
+                        if (url) externalId = new URL(url, location.href).pathname.split('/').filter(Boolean).pop() || externalId;
+                    }
+                    return {
+                        platform, externalId, url, title, company, salary,
+                        detail: clean(card.innerText || card.textContent),
+                        detailSource: externalCampusUrl ? 'external_campus_summary' : 'job_card',
+                        externalCampusUrl,
+                    };
+                };
+                const zhaopinNameMatches = (expected, observed) => {
+                    const left = normalizeIdentity(expected);
+                    const right = normalizeIdentity(observed);
+                    if (!left || !right) return false;
+                    // 只允许页面确实显示省略号时做前缀比较。“算法工程师”不能匹配“视觉算法工程师”。
+                    const truncated = /(?:\.{3}|…|⋯)\s*$/;
+                    return left === right || (truncated.test(expected) && right.startsWith(left))
+                        || (truncated.test(observed) && left.startsWith(right));
+                };
+                const zhaopinIdentityMatches = (expected, observed) => {
+                    if (!zhaopinNameMatches(expected.title, observed.title)) return false;
+                    if (expected.url && expected.url !== observed.url) return false;
+                    const companyMatched = !expected.company || zhaopinNameMatches(expected.company, observed.company)
+                        || /^客户公司[：:]/.test(observed.company);
+                    const salary = value => clean(value).replace(/\s+/g, '').replace(/[·x×]\d+薪$/i, '').toLowerCase();
+                    return companyMatched && (!expected.salary || !observed.salary || salary(expected.salary) === salary(observed.salary));
+                };
+                const readZhaopinPanel = () => {
+                    // 详情和左侧卡片有同名字段，优先读取右栏，排除隐藏的旧卡片。
+                    const field = selectors => visibleElements(selectors).find(element => !element.closest('.job-card,.joblist-box__item'));
+                    const text = selectors => {
+                        const element = field(selectors);
+                        return clean(element?.getAttribute('title') || element?.innerText || element?.textContent);
+                    };
+                    return {
+                        title: text(definition.detailTitle),
+                        company: normalizeCompany(text(definition.detailCompany)),
+                        salary: validSalaryText(text(definition.detailSalary)),
+                        url: zhaopinDetailUrl(field(['a.job-detail-view-more', '.job-detail-modules a[href*="/jobdetail/"]'])?.href),
+                        detail: detailBodyText(),
+                    };
+                };
+                const fetchInlineZhaopinDetail = async (cardJob, card) => {
+                    const blocked = () => {
+                        const dialog = zhaopinDialog();
+                        return zhaopinAuthExpired(clean(dialog?.innerText || dialog?.textContent))
+                            || /安全验证|访问受限|访问过于频繁/.test(document.title);
+                    };
+                    if (blocked()) return {...cardJob, detailIssue: 'detail_access_blocked'};
+                    card.scrollIntoView({block: 'center'});
+                    await sleep(180);
+                    const before = readZhaopinPanel();
+                    const switching = !zhaopinIdentityMatches(cardJob, before)
+                        || (!cardJob.url && (!cardJob.company || /^客户公司[：:]/.test(before.company)));
+                    const titleTarget = firstElement(card, ['.job-card__name', '.job-card__title-row']);
+                    const clickTargets = [card, titleTarget].filter(element => element && !element.closest('a[href]'));
+                    let observed = before;
+                    for (const [attempt, clickTarget] of clickTargets.entries()) {
+                        await waitIfPaused();
+                        if (!visible(clickTarget)) break;
+                        clickTarget.click();
+                        const attemptStarted = Date.now();
+                        let previous;
+                        while (Date.now() - attemptStarted < 4500) {
+                            await sleep(250);
+                            await waitIfPaused();
+                            if (blocked()) return {...cardJob, detailIssue: 'detail_access_blocked'};
+                            observed = readZhaopinPanel();
+                            // 标题、链接和正文分批刷新。切换岗位时排除仍属于上一岗位的链接或正文。
+                            const changed = !switching || (observed.detail !== before.detail
+                                && (!before.url || (observed.url && observed.url !== before.url)));
+                            const matches = changed && observed.detail.length >= 40 && zhaopinIdentityMatches(cardJob, observed);
+                            if (matches && previous?.detail === observed.detail && previous.url === observed.url
+                                && previous.company === observed.company && previous.title === observed.title) {
+                                const isOutsourcedClient = /^客户公司[：:]/.test(observed.company);
+                                return {
+                                    ...cardJob,
+                                    ...observed,
+                                    externalId: zhaopinIdFromUrl(observed.url) || cardJob.externalId,
+                                    company: isOutsourcedClient && cardJob.company
+                                        ? cardJob.company + '（' + observed.company + '）'
+                                        : observed.company || cardJob.company,
+                                    clientCompany: isOutsourcedClient ? observed.company.replace(/^客户公司[：:]\s*/, '') : '',
+                                    salary: observed.salary || cardJob.salary,
+                                    detailSource: 'inline_detail_panel',
+                                    detailLength: observed.detail.length,
+                                    detailAttempts: attempt + 1,
+                                };
+                            }
+                            previous = matches ? observed : null;
+                        }
+                    }
+                    return {
+                        ...cardJob,
+                        detailSource: 'job_card_inline_timeout',
+                        detailIssue: zhaopinIdentityMatches(cardJob, observed) ? 'inline_detail_timeout' : 'detail_identity_mismatch',
+                        observedTitle: observed.title,
+                        observedCompany: observed.company,
+                        observedDetailLength: observed.detail.length,
+                        cardStructure: Array.from(card.children).slice(0, 12).map(elementSignature),
+                    };
+                };
+                const waitFor51JobDetailResponse = async (request, open) => {
+                    let listener;
+                    let timeout;
+                    let accept;
+                    const reply = new Promise(resolve => { accept = resolve; });
+                    try {
+                        listener = GM_addValueChangeListener(DETAIL_RESPONSE_KEY, (_key, _oldValue, value) => {
+                            if (value?.requestId === request.id && job51IdFromUrl(value.url) === request.externalId) {
+                                accept(value);
+                            }
+                        });
+                        timeout = setTimeout(() => accept(null), 22000);
+                        open();
+                        return await reply;
+                    } finally {
+                        clearTimeout(timeout);
+                        if (listener != null) GM_removeValueChangeListener(listener);
+                    }
+                };
+                const fetchDetail = async (cardJob, card) => {
+                    if (platform === 'zhaopin') {
+                        if (card?.matches?.('.job-card') && !card.closest('a[href]')) return fetchInlineZhaopinDetail(cardJob, card);
+                        if (!cardJob.url || zhaopinIdFromUrl(cardJob.url) !== cardJob.externalId) {
+                            return {...cardJob, detailIssue: 'detail_url_invalid'};
+                        }
+                    }
+                    if (!cardJob.url || cardJob.externalCampusUrl) return cardJob;
+                    if (platform === 'job51' && job51IdFromUrl(cardJob.url) !== cardJob.externalId) return cardJob;
+                    const request = {
+                        id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+                        platform,
+                        externalId: cardJob.externalId,
+                        url: cardJob.url,
+                        title: cardJob.title,
+                        company: cardJob.company,
+                        createdAt: Date.now(),
+                    };
+                    await gmDelete(DETAIL_RESPONSE_KEY);
+                    await gmSet(DETAIL_REQUEST_KEY, request);
+                    const detailUrl = `${cardJob.url}#goodjobs-detail=${request.id}`;
+                    let detailTab;
+                    const open = () => { detailTab = GM_openInTab(detailUrl, {active: false, insert: true, setParent: true}); };
+                    try {
+                        let response;
+                        if (platform === 'job51') {
+                            response = await waitFor51JobDetailResponse(request, open);
+                            await waitIfPaused();
+                        } else {
+                            open();
+                            const started = Date.now();
+                            while (true) {
+                                await waitIfPaused();
+                                const candidate = await gmGet(DETAIL_RESPONSE_KEY);
+                                if (candidate?.requestId === request.id && candidate.platform === platform
+                                    && candidate.externalId === request.externalId && zhaopinDetailUrl(candidate.url) === request.url) {
+                                    response = candidate;
+                                    break;
+                                }
+                                if (Date.now() - started >= 22000) break;
+                                await sleep(400);
+                            }
+                        }
+                        if (!response) {
+                            return {...cardJob, detailSource: 'job_card_timeout', detailIssue: 'detail_no_response'};
+                        }
+                        if (platform === 'zhaopin') {
+                            if (response.detailIssue) return {...cardJob, detailIssue: response.detailIssue};
+                            if (!zhaopinIdentityMatches(cardJob, response)) return {...cardJob, detailIssue: 'detail_identity_mismatch'};
+                            if (clean(response.detail).length < 40) return {...cardJob, detailIssue: 'detail_body_missing'};
+                        }
+                        return {
+                            ...cardJob,
+                            ...response,
+                            url: platform === 'job51' ? cardJob.url : response.url,
+                            externalId: cardJob.externalId,
+                            // 前程无忧详情页顶部存在“APP下载”等通用标题，卡片岗位名更可靠。
+                            title: platform === 'job51' ? cardJob.title : response.title || cardJob.title,
+                            company: response.company || cardJob.company,
+                            salary: response.salary || cardJob.salary,
+                            detail: response.detail || cardJob.detail,
+                        };
+                    } finally {
+                        if (detailTab?.close) detailTab.close();
+                        if ((await gmGet(DETAIL_REQUEST_KEY))?.id === request.id) {
+                            await gmDelete(DETAIL_REQUEST_KEY);
+                            await gmDelete(DETAIL_RESPONSE_KEY);
+                        }
+                    }
+                };
+                const visibleElements = selectors => selectors.flatMap(selector => (
+                    Array.from(document.querySelectorAll(selector)).filter(visible)
+                ));
+                const findActionByText = (pattern, root = document) => Array.from(root.querySelectorAll('button,a,[role="button"]'))
+                    .find(element => visible(element) && pattern.test(clean(element.innerText || element.textContent)));
+                // 结果不明时保留本次尝试的去重记录，避免下一轮再次点击。
+                const unconfirmedApplication = reason => ({success: false, unconfirmed: true, reason});
+                const uncertainReceipt = text => {
+                    const compact = text.replace(/\s/g, '');
+                    return /失败|已取消|未能?成功|不成功|已下线|已关闭|已过期/.test(compact)
+                        || /(?:未能?|没有|是否)(?:已经?)?(?:成功)?(?:投递|申请)/.test(compact)
+                        || /(?:投递|申请)(?:成功)?了?[吗么嘛?？]/.test(compact);
+                };
+                // 按回执开头匹配，避免把帮助文字或“没有投递成功”中的片段当作回执。
+                const applicationReceipt = text => !uncertainReceipt(text)
+                    && /^(?:恭喜[您你]?[，,！! ]*)?(?:[您你]的?)?(?:简历)?(?:已?(?:投递|申请)成功|已?成功(?:投递|申请)|已投递|已申请)(?:$|[，,。！!：:\s])/.test(text);
+                const needsApplicationInput = text => /(?:选择|完善|补充|填写|上传|切换).{0,10}(?:简历|信息|资料|附件|地区)|验证码|邀请码/.test(text);
+                const noticeSnapshot = nodes => new Map(nodes.map(node => [node, clean(node.innerText || node.textContent)]));
+                const changedNotices = (nodes, previous) => Array.from(noticeSnapshot(nodes))
+                    .filter(([node, text]) => text && previous.get(node) !== text)
+                    .map(([, text]) => text);
+                const zhaopinButtonReady = button => !!button && visible(button) && !button.disabled
+                    && !button.closest('[disabled],[aria-disabled="true"],.disabled,.job-card,.joblist-box__item')
+                    && !button.querySelector('button,[role="button"]');
+                const findZhaopinContactAction = () => visibleElements([
+                    '.job-detail-summary__prechat button', '.job-detail-summary__prechat',
+                    '.job-detail-chat__btn', '.job-detail-summary button',
+                ]).find(button => zhaopinButtonReady(button)
+                    && /^(立即投递|投递职位|申请职位|立即申请)$/.test(clean(button.innerText || button.textContent)));
+                const zhaopinJobStillSelected = job => {
+                    if (job.detailSource !== 'inline_detail_panel' || !job.url || zhaopinIdFromUrl(job.url) !== job.externalId) return false;
+                    const current = readZhaopinPanel();
+                    const client = current.company.replace(/^客户公司[：:]\s*/, '');
+                    const sameCompany = job.clientCompany ? job.clientCompany === client : zhaopinNameMatches(job.company, current.company);
+                    return sameCompany && zhaopinIdentityMatches(job, current) && job.detail === current.detail;
+                };
+                const zhaopinDialog = () => visibleElements([
+                    '.a-job-apply-error-message-panel', '.a-job-apply-block-panel', '.a-job-apply-workflow',
+                    '.a-job-apply-resume-selection-panel', '.a-job-apply-invite-code-panel',
+                    '.a-dialog', '.ivu-modal', '[role="dialog"]', '.deliver-greeting-modal',
+                ]).find(element => clean(element.innerText || element.textContent)) || null;
+                const zhaopinAuthExpired = text => /凭证失效|登录(?:已)?失效|登录过期|请(?:先|重新)登录/.test(text);
+                const zhaopinLoginRequired = () => ({
+                    success: false, authExpired: true, retrySafe: true, reason: '智联登录已失效，请重新登录后再开始',
+                });
+                const zhaopinNotifications = () => visibleElements([
+                    '.a-toast__content', '.ivu-message-notice-content', '[role="alert"]', '.deliver-greeting-modal',
+                ]);
+                const zhaopinApplicationResult = async (job, button, priorNotices) => {
+                    const deadline = Date.now() + 15000;
+                    while (Date.now() < deadline) {
+                        const dialog = zhaopinDialog();
+                        const dialogText = clean(dialog?.innerText || dialog?.textContent);
+                        if (zhaopinAuthExpired(dialogText)) return zhaopinLoginRequired();
+                        // 只认本次投递后的新回执。出现聊天输入框、地区选择框均不能说明已投递。
+                        const notices = changedNotices(zhaopinNotifications(), priorNotices);
+                        if (notices.some(zhaopinAuthExpired)) return zhaopinLoginRequired();
+                        const status = clean(button.innerText || button.textContent);
+                        // 否定或询问优先于按钮变化，例如“未投递成功”也包含文字“投递成功”。
+                        if ([dialogText, status, ...notices].some(uncertainReceipt)) {
+                            return unconfirmedApplication('智联未确认投递成功，请在投递记录中核对，避免重复申请');
+                        }
+                        if ((dialog && !applicationReceipt(dialogText)) || [dialogText, ...notices].some(needsApplicationInput)) {
+                            return unconfirmedApplication('智联需要确认或补充信息，请在当前页面手动核对投递状态');
+                        }
+                        if ((notices.some(applicationReceipt) || applicationReceipt(dialogText)) && zhaopinJobStillSelected(job)) {
+                            return {success: true, mode: 'application_submitted', detail: '智联已显示投递成功'};
+                        }
+                        if (/^(已投递|投递成功|已申请|申请成功)$/.test(status) && button.isConnected !== false && zhaopinJobStillSelected(job)) {
+                            return {success: true, detail: status, mode: 'application_submitted'};
+                        }
+                        await sleep(300);
+                    }
+                    return unconfirmedApplication('没有收到智联投递回执，请在投递记录中核对，避免重复申请');
+                };
+                const executeZhaopinApplication = async (job, decision, plan) => {
+                    const skip = reason => ({success: false, safeSkip: true, retrySafe: true, reason});
+                    if (decision.autoSend !== true || plan?.allowExecute !== true || plan.plannedActions?.[0]?.type !== 'apply_and_contact') {
+                        return {success: false, reason: '本地控制台已禁止投递，请检查当前任务设置'};
+                    }
+                    if (!zhaopinJobStillSelected(job)) return skip('无法确认当前详情与评分岗位一致，本次未投递');
+                    const actionButton = findZhaopinContactAction();
+                    if (!actionButton) return skip('当前岗位没有可用的“立即投递”按钮，未发起额外沟通');
+                    const actionLabel = clean(actionButton.innerText || actionButton.textContent);
+                    const dialog = zhaopinDialog();
+                    if (dialog) {
+                        if (zhaopinAuthExpired(clean(dialog.innerText || dialog.textContent))) return zhaopinLoginRequired();
+                        return {success: false, retrySafe: true, reason: '请先处理智联页面上的弹窗，本次未投递'};
+                    }
+                    // 智联在投递时自行发送平台简历和招呼。只点击一次投递，绝不在聊天框追发消息。
+                    await rememberLiveAttempt(job, decision, actionLabel);
+                    const state = await readState();
+                    if (!state.active || (state.ownerId && state.ownerId !== INSTANCE_ID)) throw new Error('运行已由新页面接管');
+                    if (state.paused) return skip('任务暂停，本次未投递');
+                    if (!zhaopinSearchMatches(state.currentKeyword) || !zhaopinJobStillSelected(job) || findZhaopinContactAction() !== actionButton
+                        || clean(actionButton.innerText || actionButton.textContent) !== actionLabel || zhaopinDialog()) {
+                        return skip('页面已变化，本次未投递');
+                    }
+                    const priorNotices = noticeSnapshot(zhaopinNotifications());
+                    const logged = logAction({action: 'zhaopin_contact_clicking', decisionId: decision.decisionId, company: job.company, title: job.title, actionLabel});
+                    actionButton.click();
+                    const result = await zhaopinApplicationResult(job, actionButton, priorNotices);
+                    await logged;
+                    return result;
+                };
+
+                const find51JobApplyButton = card => Array.from(card?.querySelectorAll?.('button,a,[role="button"]') || [])
+                    .find(element => visible(element) && !element.disabled && element.getAttribute('aria-disabled') !== 'true'
+                        && /^(投递|立即投递|投递简历|申请职位|立即申请)$/.test(clean(element.innerText || element.textContent))) || null;
+                const find51JobAppliedText = card => Array.from(card?.querySelectorAll?.('button,a,[role="button"],span') || [])
+                    .filter(visible)
+                    .map(element => clean(element.innerText || element.textContent))
+                    .find(text => /^(已投递|已申请|已投简历)$/.test(text)) || '';
+                const job51Notices = () => visibleElements([
+                    '.el-message', '.el-notification', '.el-message-box', '.el-dialog',
+                    '[class*="toast"]', '[role="alert"]',
+                ]);
+                const find51JobDialog = () => visibleElements([
+                    '.el-dialog', '.el-message-box', '[role="dialog"]', '[class*="dialog"]', '[class*="modal"]',
+                ]).find(element => /投递|申请|简历|登录|凭证|验证码|安全验证|应届生|网申/.test(clean(element.innerText || element.textContent))) || null;
+                const click51JobAction = async (button, card, ignoredDialog = null) => {
+                    const previousNotices = noticeSnapshot(job51Notices());
+                    button.click();
+                    const deadline = Date.now() + 15000;
+                    while (Date.now() < deadline) {
+                        const dialog = find51JobDialog();
+                        if (dialog && dialog !== ignoredDialog && !ignoredDialog?.contains?.(dialog)) {
+                            return {type: 'dialog', element: dialog};
+                        }
+                        const notices = changedNotices(job51Notices(), previousNotices);
+                        if (notices.some(text => uncertainReceipt(text) || needsApplicationInput(text))) {
+                            return {type: 'unknown', detail: '前程无忧未确认投递成功，请在投递记录中核对'};
+                        }
+                        const successText = find51JobAppliedText(card) || notices.find(applicationReceipt);
+                        if (successText) return {type: 'success', detail: successText};
+                        await sleep(300);
+                    }
+                    return {type: 'unknown', detail: '点击投递后未识别到“已申请”、成功提示或确认弹窗'};
+                };
+                const matches51JobApplication = request => Boolean(request?.id && detailMatchesRequest(request)
+                    && location.hash === `#goodjobs-apply=${request.id}`);
+                const APPLICATION_CLAIM_KEY = APPLICATION_REQUEST_KEY + ':claimed';
+                const pending51JobApplication = request => GM_getValue(APPLICATION_REQUEST_KEY, null)?.id === request.id
+                    && GM_getValue(APPLICATION_RESPONSE_KEY, null)?.requestId !== request.id;
+                const owns51JobApplication = request => {
+                    const claim = GM_getValue(APPLICATION_CLAIM_KEY, null);
+                    return claim?.requestId === request.id && claim.instanceId === INSTANCE_ID && pending51JobApplication(request);
+                };
+                const canApply51Job = async request => {
+                    const config = await requestLocal('/client-config');
+                    if (config.executionMode !== 'live' || config.deliveryMode !== 'auto' || config.platforms?.job51?.enabled !== true) return false;
+                    const state = await readState();
+                    if (!state.active || state.paused || state.ownerId !== (request?.ownerId || INSTANCE_ID)
+                        || !state.strategyRevision || state.strategyRevision !== config.strategyRevision) return false;
+                    if (!request) return true;
+                    return owns51JobApplication(request) && matches51JobApplication(request);
+                };
+                const stopped51JobApplication = () => ({
+                    success: false, retrySafe: true, reason: '任务、运行模式或岗位已变化，已停止投递，请重新开始。',
+                });
+                const complete51JobApplicationDialog = async (dialog, card, autoMode, request = null) => {
+                    const dialogText = clean(dialog.innerText || dialog.textContent).slice(0, 800);
+                    // 校招站可能要求独立登录，且主站没有提供能核对目标职位的回执。
+                    if (/应届生|校园招聘|校招|网申/.test(dialogText)) {
+                        return {
+                            success: false,
+                            retrySafe: true,
+                            campusRedirect: true,
+                            reason: '检测到应届生/校园网申流程，请手动登录校招平台、核对岗位并申请。主站未投递。',
+                        };
+                    }
+                    if (/凭证失效|登录|验证码|安全验证|身份验证/.test(dialogText)) {
+                        return {success: false, authExpired: true, retrySafe: true, reason: '请先在前程无忧完成登录或验证，再重新开始。'};
+                    }
+                    if (uncertainReceipt(dialogText) || needsApplicationInput(dialogText)) {
+                        return unconfirmedApplication('网站未确认投递成功，请手动查看岗位状态');
+                    }
+                    if (applicationReceipt(dialogText)) {
+                        return {success: true, detail: dialogText, mode: 'application_submitted'};
+                    }
+                    if (/成功|是否已|[吗么嘛][?？]/.test(dialogText)) {
+                        return unconfirmedApplication('弹窗未明确确认本次投递，请手动核对');
+                    }
+                    if (/上传|添加附件|选择本地文件/.test(dialogText)) {
+                        return {success: false, reason: `投递弹窗要求上传本地文件，脚本不会自动选择文件：${dialogText}`};
+                    }
+                    if (!/投递|申请|简历/.test(dialogText)) {
+                        return {success: false, reason: `弹窗用途不明确，已停止：${dialogText}`};
+                    }
+                    const confirmButton = findActionByText(/^(确认|确定|立即投递|确认投递|投递|申请|立即申请|使用该简历投递|继续投递|继续)$/, dialog);
+                    if (!confirmButton) return {success: false, reason: `出现投递弹窗但没有识别到确认按钮：${dialogText}`};
+                    if (!autoMode && !window.confirm(`前程无忧即将确认投递：\n\n${dialogText}\n\n是否点击“${clean(confirmButton.innerText)}”？`)) {
+                        return {success: false, cancelled: true, retrySafe: true, reason: '用户取消确认投递'};
+                    }
+                    if (!await canApply51Job(request) || !confirmButton.isConnected || !visible(confirmButton)
+                        || clean(dialog.innerText || dialog.textContent).slice(0, 800) !== dialogText) return stopped51JobApplication();
+                    const outcome = await click51JobAction(confirmButton, card, dialog);
+                    return outcome.type === 'success'
+                        ? {success: true, detail: outcome.detail, mode: 'application_submitted'}
+                        : unconfirmedApplication(outcome.detail || '确认后未识别到投递成功状态');
+                };
+                const run51JobApplicationWorker = async () => {
+                    if (platform !== 'job51') return false;
+                    const request = await gmGet(APPLICATION_REQUEST_KEY);
+                    if (!matches51JobApplication(request)) return false;
+                    const consume = async () => {
+                        // 先占用一次性请求，详情页刷新或回执尚在路上时都不允许再次点击。
+                        if (!pending51JobApplication(request) || GM_getValue(APPLICATION_CLAIM_KEY, null)?.requestId === request.id) return true;
+                        await gmSet(APPLICATION_CLAIM_KEY, {requestId: request.id, instanceId: INSTANCE_ID});
+                        if (owns51JobApplication(request)) await apply51JobInWorker(request);
+                        return true;
+                    };
+                    const locks = window.navigator?.locks;
+                    return locks?.request
+                        ? locks.request(`goodJobs:51job:${request.id}`, {ifAvailable: true}, lock => lock ? consume() : true)
+                        : consume();
+                };
+                const apply51JobInWorker = async request => {
+                    const detail = await read51JobDetail(request);
+                    // 只允许在目标岗位标题区域查找按钮，排除推荐岗位和页脚。
+                    const root = firstElement(document, ['.tHeader', '.job-detail-header', '.job-detail-summary', '.job-header'], true);
+                    let result;
+                    const alreadyApplied = find51JobAppliedText(root);
+                    if (!hasFull51JobDetail(detail) || normalizeIdentity(detail.title) !== normalizeIdentity(request.title)) {
+                        result = {success: false, retrySafe: true, authExpired: detail.detailIssue === 'detail_access_blocked',
+                            reason: '无法核对详情页职位或需要登录验证，未投递'};
+                    } else if (alreadyApplied) {
+                        result = {
+                            success: false,
+                            safeSkip: true,
+                            alreadyApplied: true,
+                            reason: `详情页显示“${alreadyApplied}”，无需重复投递`,
+                            mode: 'application_already_done',
+                        };
+                    } else {
+                        const button = find51JobApplyButton(root);
+                        if (!button) {
+                            result = {success: false, safeSkip: true, retrySafe: true, reason: '详情页没有找到可用的“投递”按钮'};
+                        } else if (!await canApply51Job(request) || !button.isConnected || find51JobDialog()
+                            || find51JobApplyButton(root) !== button) {
+                            result = stopped51JobApplication();
+                        } else {
+                            button.scrollIntoView({block: 'center'});
+                            const outcome = await click51JobAction(button, root);
+                            if (outcome.type === 'dialog') {
+                                result = await complete51JobApplicationDialog(outcome.element, root, true, request);
+                            } else if (outcome.type === 'success') {
+                                result = {success: true, detail: outcome.detail, mode: 'application_submitted'};
+                            } else {
+                                result = unconfirmedApplication(outcome.detail || '详情页点击后未识别到投递结果');
+                            }
+                        }
+                    }
+                    if (!owns51JobApplication(request)) return;
+                    await gmSet(APPLICATION_RESPONSE_KEY, {
+                        requestId: request.id,
+                        ...result,
+                        completedAt: new Date().toISOString(),
+                    });
+                };
+                const execute51JobApplicationInDetailTab = async job => {
+                    const request = {
+                        id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+                        ownerId: INSTANCE_ID,
+                        platform,
+                        externalId: job.externalId,
+                        url: job.url,
+                        title: job.title,
+                        company: job.company,
+                        createdAt: Date.now(),
+                    };
+                    await gmDelete(APPLICATION_RESPONSE_KEY);
+                    await gmSet(APPLICATION_REQUEST_KEY, request);
+                    let applicationTab;
+                    const started = Date.now();
+                    try {
+                        applicationTab = GM_openInTab(`${job.url}#goodjobs-apply=${request.id}`, {active: false, insert: true, setParent: true});
+                        while (Date.now() - started < 35000) {
+                            await waitIfPaused();
+                            const response = await gmGet(APPLICATION_RESPONSE_KEY);
+                            if (response?.requestId === request.id) return response;
+                            await sleep(400);
+                        }
+                        return unconfirmedApplication('岗位详情页投递执行超时，未确认是否成功');
+                    } finally {
+                        if (applicationTab?.close) applicationTab.close();
+                        if ((await gmGet(APPLICATION_REQUEST_KEY))?.id === request.id) {
+                            await gmDelete(APPLICATION_REQUEST_KEY);
+                            await gmDelete(APPLICATION_RESPONSE_KEY);
+                            if (GM_getValue(APPLICATION_CLAIM_KEY, null)?.requestId === request.id) await gmDelete(APPLICATION_CLAIM_KEY);
+                        }
+                    }
+                };
+                const matches51JobCard = (card, job) => {
+                    if (!card?.isConnected) return false;
+                    const title = firstText(card, definition.title);
+                    const company = normalizeCompany(firstText(card, definition.company));
+                    const salary = firstSalary(card, definition.salary) || validSalaryText(card.innerText || card.textContent);
+                    const identity = read51JobCardIdentity(card, title, company, salary);
+                    return !identity.conflict && !is51JobCampusUrl(identity.target)
+                        && !!identity.id && identity.id === job.externalId
+                        && normalizeIdentity(title) === normalizeIdentity(job.title)
+                        && (!company || normalizeIdentity(company) === normalizeIdentity(job.company))
+                        && (!salary || !job.salary || salary === job.salary);
+                };
+                const execute51JobApplication = async (job, decision, autoMode = false, sourceCard = null) => {
+                    if (job.externalCampusUrl) {
+                        return {
+                            success: false,
+                            safeSkip: true,
+                            retrySafe: true,
+                            reason: '该岗位详情属于校招/应届生子平台，请手动登录、核对岗位并申请',
+                        };
+                    }
+                    if (!hasFull51JobDetail(job) || !/^\d+$/.test(job.externalId)
+                        || (job.url && job51IdFromUrl(job.url) !== job.externalId)) return stopped51JobApplication();
+                    // 无链接的卡片可能被列表复用于另一同名岗位。只有仍能核对 ID 的卡片可以直接投递。
+                    const card = matches51JobCard(sourceCard, job) ? sourceCard : null;
+                    if (card) {
+                        card.scrollIntoView({block: 'center'});
+                        await sleep(180);
+                        const alreadyApplied = find51JobAppliedText(card);
+                        if (alreadyApplied) {
+                            return {success: false, safeSkip: true, alreadyApplied: true, reason: `页面显示“${alreadyApplied}”，无需重复投递`, mode: 'application_already_done'};
+                        }
+                    }
+                    const button = card ? find51JobApplyButton(card) : null;
+                    if (!button && !job.url) return {success: false, safeSkip: true, retrySafe: true, reason: '没有定位到岗位卡片，也没有可用的岗位详情地址'};
+                    const actionLabel = button ? clean(button.innerText || button.textContent) : '详情页投递';
+                    if (!autoMode && !window.confirm(
+                        `即将进行一次前程无忧真实投递：\n\n岗位：${job.title}\n公司：${job.company}\n匹配度：${decision.score}\n按钮：${actionLabel}\n\n是否继续？`
+                    )) return {success: false, cancelled: true, retrySafe: true, reason: '用户取消投递'};
+                    if (find51JobDialog()) return {success: false, retrySafe: true, reason: '请先处理前程无忧页面上的弹窗，本次未投递'};
+                    await logAction({
+                        action: 'job51_application_clicking', decisionId: decision.decisionId,
+                        company: job.company, title: job.title, externalId: job.externalId, actionLabel,
+                    });
+                    await rememberLiveAttempt(job, decision, actionLabel);
+                    await waitIfPaused();
+                    if (!button) {
+                        await addLog(`从已核对岗位编号的详情页投递：[${job.company}] ${job.title}`);
+                        return execute51JobApplicationInDetailTab(job);
+                    }
+                    if (!await canApply51Job() || !matches51JobCard(card, job) || find51JobDialog()
+                        || find51JobApplyButton(card) !== button) return stopped51JobApplication();
+                    const outcome = await click51JobAction(button, card);
+                    if (outcome.type === 'dialog') return complete51JobApplicationDialog(outcome.element, card, autoMode);
+                    if (outcome.type === 'success') {
+                        return {success: true, detail: outcome.detail, mode: 'application_submitted'};
+                    }
+                    return unconfirmedApplication(outcome.detail);
+                };
+                const show51JobCampusNotice = () => {
+                    // 不读取旧版留下的校招任务。任意应届生标签页都不能代替原岗位申请。
+                    const notice = document.createElement('div');
+                    notice.setAttribute('role', 'status');
+                    notice.style.cssText = 'position:fixed;bottom:16px;left:16px;max-width:min(340px,85vw);padding:12px 16px;z-index:2147483647;background:#183345;color:white;border-radius:10px;font:14px/1.6 sans-serif';
+                    notice.textContent = 'goodJobs · 校招岗位请在本站手动登录、核对岗位并申请。这里不会自动投递。';
+                    const dismiss = document.createElement('button');
+                    dismiss.type = 'button';
+                    dismiss.textContent = '知道了';
+                    dismiss.style.cssText = 'margin-left:8px;border:0;background:transparent;color:white;text-decoration:underline;cursor:pointer';
+                    dismiss.addEventListener('click', () => notice.remove());
+                    notice.append(dismiss);
+                    (document.body || document.documentElement).appendChild(notice);
+                };
+
+                const finishRun = async (state, message, config) => {
+                    const done = {...state, active: false, paused: false, phase: 'done', finishedAt: Date.now()};
+                    await saveState(done);
+                    setRunButton(done);
+                    await addLog(message);
+                    await addLog(config?.executionMode === 'test'
+                        ? '发送安全锁：未发送任何消息或简历'
+                        : Number(state.liveSent || 0) > 0
+                            ? `本次已确认投递 ${state.liveSent} 个岗位`
+                            : '本次正式扫描没有已确认的投递');
+                };
+                const recordLiveAttemptResult = async result => {
+                    if (result.retrySafe) {
+                        await forgetLiveAttempt({company: result.company, title: result.title});
+                    }
+                    const isJob51 = platform === 'job51';
+                    const action = isJob51
+                        ? result.campusRedirect ? 'job51_campus_redirect_skipped'
+                            : result.alreadyApplied ? 'job51_already_applied'
+                            : result.success ? 'job51_application_sent'
+                            : result.retrySafe ? 'job51_application_not_sent'
+                                : result.cancelled ? 'job51_application_cancelled' : 'job51_application_failed'
+                        : result.success
+                            ? /^application_/.test(result.mode || '') ? 'zhaopin_application_sent' : 'zhaopin_greeting_sent'
+                            : result.retrySafe ? 'zhaopin_contact_not_sent'
+                                : result.cancelled ? 'zhaopin_greeting_cancelled' : 'zhaopin_greeting_failed';
+                    await logAction({
+                        action: result.unconfirmed ? 'application_unconfirmed' : action,
+                        decisionId: result.decisionId,
+                        company: result.company,
+                        title: result.title,
+                        score: result.score,
+                        detail: result.detail || null,
+                        reason: result.reason || null,
+                        mode: result.mode || null,
+                    });
+                };
+                const finishLiveAttempt = async (state, result) => {
+                    await recordLiveAttemptResult(result);
+                    const stopped = {
+                        ...state,
+                        active: false,
+                        paused: false,
+                        phase: result.success ? 'live_action_done' : result.authExpired ? 'login_required' : 'live_action_stopped',
+                        finishedAt: Date.now(),
+                    };
+                    await saveState(stopped);
+                    setRunButton(stopped);
+                    if (result.success) {
+                        await addLog(`${/^application_/.test(result.mode || '') ? '在线简历已投递' : '真实沟通已执行'}：${result.detail || '页面已显示成功状态'}`);
+                    } else if (result.unconfirmed) {
+                        await addLog(`投递结果待核对：${result.reason}`);
+                    } else if (result.authExpired) {
+                        await addLog(`${definition.name}登录已失效：本次确认未发送，请重新登录后再开始`);
+                    } else if (result.cancelled) {
+                        await addLog(`本次真实操作已取消：${result.reason}`);
+                    } else if (result.campusRedirect) {
+                        await addLog(`检测到校招网申：主站未完成投递，请在应届生平台手动申请；本次未占用七天去重`);
+                    } else {
+                        await addLog(`本次真实操作未完成：${result.reason}`);
+                    }
+                    await addLog('单岗位安全限制：程序已自动停止，不会继续处理其他岗位');
+                };
+                const verify51JobSearchPage = state => {
+                    if (platform !== 'job51') return;
+                    const pageUrl = new URL(location.href);
+                    const pageKeyword = clean(pageUrl.searchParams.get('keyword'));
+                    const expectedKeyword = clean(state.currentKeyword);
+                    const correctPath = pageUrl.hostname === 'we.51job.com' && pageUrl.pathname === '/pc/search';
+                    const correctKeyword = normalizeIdentity(pageKeyword) === normalizeIdentity(expectedKeyword);
+                    if (!correctPath || !correctKeyword) {
+                        throw new Error(
+                            `当前页面未进入目标搜索结果页（地址：${pageUrl.hostname}${pageUrl.pathname || '/'}，`
+                            + `页面关键词：${pageKeyword || '无'}，目标关键词：${expectedKeyword || '无'}），`
+                            + '已停止以避免扫描首页或上一轮推荐岗位',
+                        );
+                    }
+                };
+                const verifySearchPage = state => {
+                    if (platform === 'zhaopin') verifyZhaopinSearchPage(state);
+                    else verify51JobSearchPage(state);
+                };
+                const canScoreDetail = job => {
+                    if (job.detailIssue) return false;
+                    if (platform === 'job51') return /^\d+$/.test(job.externalId) && hasFull51JobDetail(job);
+                    return platform === 'zhaopin' && ['detail_page', 'inline_detail_panel'].includes(job.detailSource)
+                        && clean(job.detail).length >= 40;
+                };
+                const detailIssues = {
+                    detail_access_blocked: '网站要求登录或验证', detail_body_missing: '没有读到职位描述',
+                    detail_page_loading: '详情页未加载完成', detail_no_response: '详情页没有返回结果',
+                    detail_identity_mismatch: '职位详情与卡片不一致', detail_url_invalid: '职位链接无效',
+                    inline_detail_timeout: '右侧详情加载超时', external_campus_summary: '校招岗位请手动登录应届生网站申请',
+                    job_card: '没有找到对应的职位详情', missing: '没有找到对应的职位详情',
+                };
+                const confirmCurrentPlan = async (job, decision) => {
+                    while (true) {
+                        const before = await waitIfPaused();
+                        verifySearchPage(before);
+                        const pauses = pauseCount;
+                        const plan = await requestLocal('/api/execution/plan', 'POST', {platform, job, decision});
+                        if (plan.allowExecute !== true) throw new Error(plan.plannedActions?.[0]?.label || '发送条件已改变');
+                        const after = await readState();
+                        // 暂停期间可能关闭了自动发送，恢复后重新确认，旧结果不能生效。
+                        if (after.paused || pauseCount !== pauses) continue;
+                        if (!after.active || (after.ownerId && after.ownerId !== INSTANCE_ID)) throw new Error('运行已由新页面接管');
+                        verifySearchPage(after);
+                        return plan;
+                    }
+                };
+                const processCurrentKeyword = async (config, state, keywords, maxJobs) => {
+                    // 搜索可能打开/切换页面；先检查任务所有权，避免旧页面和新页面各输出一次倒计时。
+                    state = await waitIfPaused();
+                    verifySearchPage(state);
+                    const filterWait = Number(config.frontend?.manualFilterWaitMs ?? MANUAL_FILTER_WAIT_MS);
+                    const waitLeft = Math.max(0, filterWait - (Date.now() - Number(state.searchStartedAt || 0)));
+                    if (waitLeft > 0) {
+                        await addLog(`请在 ${(waitLeft / 1000).toFixed(0)} 秒内手动选择地区、薪资等筛选条件`);
+                        const deadline = Date.now() + waitLeft;
+                        while (Date.now() < deadline) {
+                            await waitIfPaused();
+                            await sleep(Math.min(400, deadline - Date.now()));
+                        }
+                    }
+                    await waitIfPaused();
+                    verifySearchPage(state);
+                    await addLog(`开始筛选「${state.currentKeyword}」`);
+                    let apiJobs = [];
+                    if (platform === 'job51') {
+                        try {
+                            apiJobs = await fetch51JobSearchApi(state.currentKeyword, maxJobs, Number(state.pageAdvanceCount || 0) + 1);
+                            if (apiJobs.length) {
+                                await addLog(`前程无忧搜索接口已返回 ${apiJobs.length} 个岗位，按真实岗位 ID 补充 JD`);
+                                await logAction({
+                                    action: 'job51_search_api_succeeded',
+                                    keyword: state.currentKeyword,
+                                    count: apiJobs.length,
+                                    fullDetailCount: apiJobs.filter(job => job.detailSource === 'search_api').length,
+                                });
+                            }
+                        } catch (error) {
+                            await logAction({action: 'job51_search_api_failed', keyword: state.currentKeyword, reason: error.message});
+                            if (error.accessBlocked) throw error;
+                            await addLog('搜索接口暂不可用，改从岗位详情页读取');
+                        }
+                    }
+                    // 前程无忧真实投递必须以当前页面的 DOM 卡片为准；搜索接口只补充完整 JD。
+                    // 这样评分通过后可以直接点击同一张卡片的投递按钮，不依赖接口结果顺序。
+                    const cards = await loadCards(Math.min(maxJobs, 100));
+                    if (!cards.length) {
+                        await logAction({action: 'platform_dom_diagnostics', diagnostics: collectListDiagnostics()});
+                        await logAction({action: 'platform_structure_diagnostics', diagnostics: collectStructureDiagnostics()});
+                        await addLog(`页面诊断：${pageDiagnostics()}`);
+                        throw new Error('没有识别到岗位列表；请确认已经登录，且当前页面确实显示了岗位卡片');
+                    }
+                    await addLog(platform === 'zhaopin' && Number(state.keywordIndex || 0) > 0
+                        ? `岗位列表已识别 ${cards.length} 条（可能包含前轮保留卡片，处理时自动去重）`
+                        : `岗位列表已识别 ${cards.length} 条`);
+                    let current = await readState();
+                    const job51Details = new Map(Object.entries(current.job51Details || {}));
+                    let job51CacheChanged = false;
+                    const keywordSeenKey = String(Number(current.keywordIndex || 0));
+                    const seenByKeyword = current.seenByKeyword && typeof current.seenByKeyword === 'object'
+                        ? current.seenByKeyword
+                        : {};
+                    // 每个搜索词单独去重，保证“每词查看 10 个”确实能分别达到 10 个。
+                    // 真正发送时仍由七天去重和真实点击记录阻止跨关键词重复联系。
+                    const seen = new Set(Array.isArray(seenByKeyword[keywordSeenKey]) ? seenByKeyword[keywordSeenKey] : []);
+                    const withCurrentKeywordSeen = value => ({
+                        ...value,
+                        seenByKeyword: {
+                            ...(value.seenByKeyword || {}),
+                            [keywordSeenKey]: Array.from(seen).slice(-1000),
+                        },
+                    });
+                    let roundProcessed = 0;
+                    let resolvedJob51Ids = 0;
+                    let scoredJob51Count = 0;
+                    for (const [index, card] of cards.entries()) {
+                        current = await waitIfPaused();
+                        if (keywordRemaining(current, maxJobs) <= 0) break;
+                        verifySearchPage(current);
+                        let cardJob = await extractCard(card, index);
+                        if (platform === 'job51' && !cardJob.externalCampusUrl && apiJobs.length) {
+                            const apiMatch = match51Job(cardJob, apiJobs);
+                            if (apiMatch) {
+                                cardJob = {
+                                    ...cardJob,
+                                    url: cardJob.url || apiMatch.url,
+                                    company: cardJob.company || apiMatch.company,
+                                    salary: cardJob.salary || apiMatch.salary,
+                                    detail: apiMatch.detail || cardJob.detail,
+                                    detailSource: apiMatch.detailSource || cardJob.detailSource,
+                                    detailLength: apiMatch.detailLength || clean(cardJob.detail).length,
+                                };
+                            }
+                        }
+                        const hasJob51Id = platform === 'job51' && /^\d+$/.test(cardJob.externalId);
+                        if (hasJob51Id && !hasFull51JobDetail(cardJob)) {
+                            const cached = job51Details.get(cardJob.externalId);
+                            if (cached) cardJob = {...cardJob, detail: cached, detailSource: 'detail_cache', detailLength: cached.length};
+                        }
+                        let key = cardJob.url || `${cardJob.title}|${cardJob.company}|${cardJob.salary}`;
+                        if (platform === 'job51') {
+                            key = hasJob51Id ? cardJob.externalId : `page:${state.pageAdvanceCount || 0}:card:${index}`;
+                        }
+                        if (!cardJob.title || seen.has(key)) continue;
+                        seen.add(key);
+                        if (hasJob51Id) resolvedJob51Ids += 1;
+                        const progress = `${maxJobs - keywordRemaining(current, maxJobs) + 1}/${maxJobs}`;
+                        const job = hasFull51JobDetail(cardJob)
+                            ? cardJob
+                            : await fetchDetail(cardJob, card);
+                        if (hasJob51Id && hasFull51JobDetail(job) && job51Details.get(job.externalId) !== job.detail) {
+                            job51Details.set(job.externalId, job.detail);
+                            job51CacheChanged = true;
+                        }
+                        if (!canScoreDetail(job)) {
+                            // 两个平台都不使用卡片摘要评分。
+                            const issue = job.detailIssue || (job.detailSource === 'job_card_inline_timeout'
+                                ? 'inline_detail_timeout' : job.detailSource);
+                            await addLog(`${progress} ${job.title} · ${detailIssues[issue] || '信息不足'}，未评分、未投递`);
+                            await logAction({
+                                action: platform === 'job51' ? 'job51_insufficient_detail' : 'platform_job_detail_failed',
+                                company: job.company || null,
+                                title: job.title,
+                                salary: job.salary,
+                                externalId: job.externalId,
+                                url: job.url || undefined,
+                                reason: issue,
+                                observedTitle: job.observedTitle || null,
+                                observedCompany: job.observedCompany || null,
+                                observedDetailLength: job.observedDetailLength ?? job.detailLength ?? 0,
+                                detailReadyState: job.detailReadyState || null,
+                                cardStructure: job.cardStructure || [],
+                            });
+                            roundProcessed += 1;
+                            current = withCurrentKeywordSeen(recordKeywordView(current));
+                            await saveState(current);
+                            if (job.detailIssue === 'detail_access_blocked') {
+                                await finishRun(current, `${definition.name}要求登录或验证，请完成后重新开始`, config);
+                                return;
+                            }
+                            continue;
+                        }
+                        await waitIfPaused();
+                        const decision = await requestLocal('/get-job-score', 'POST', job);
+                        if (decision.strategyRevision !== config.strategyRevision) throw new Error('规则已更新，请重新开始');
+                        if (platform === 'job51') scoredJob51Count += 1;
+                        const plan = await requestLocal('/api/execution/plan', 'POST', {platform, job, decision});
+                        if (config.executionMode === 'test' && plan.allowExecute) {
+                            throw new Error('安全锁异常：测试执行器收到 allowExecute=true，已立即停止');
+                        }
+                        const planned = (plan.plannedActions || []).map(item => item.label || item.type).join('、') || '无';
+                        await addLog(`${progress} ${job.title} · ${job.company || '公司未知'} · ${decision.score} 分 · ${planned}`);
+                        await logAction({
+                            action: config.executionMode === 'test' ? 'platform_test_planned' : 'platform_live_planned',
+                            decisionId: decision.decisionId,
+                            company: job.company || null,
+                            clientCompany: job.clientCompany || null,
+                            title: job.title,
+                            salary: job.salary,
+                            score: decision.score,
+                            externalId: job.externalId,
+                            url: job.url,
+                            detailSource: job.detailSource,
+                            detailLength: Number(job.detailLength || clean(job.detail).length),
+                            plannedActions: plan.plannedActions,
+                            blockedBy: plan.blockedBy,
+                        });
+                        roundProcessed += 1;
+                        current = withCurrentKeywordSeen(recordKeywordView(current));
+                        await saveState(current);
+                        if (
+                            config.executionMode === 'live'
+                            && ['zhaopin', 'job51'].includes(platform)
+                            && config.deliveryMode === 'auto' && decision.autoSend === true
+                            && plan.allowExecute === true
+                        ) {
+                            const locallyAttempted = await hasLiveAttempt(job);
+                            if (locallyAttempted && plan.contactRetrySafe) {
+                                await forgetLiveAttempt(job);
+                                await addLog(`岗位 [${job.title}] 上次因登录失效确认未发送，已允许重试`);
+                            } else if (locallyAttempted) {
+                                await addLog(platform === 'job51'
+                                    ? `岗位 [${job.title}] 曾点击过真实投递按钮，为避免重复投递已跳过`
+                                    : `岗位 [${job.title}] 曾点击过真实沟通按钮，为避免重复联系已跳过`);
+                                await logAction({
+                                    action: platform === 'job51' ? 'job51_duplicate_attempt_blocked' : 'zhaopin_duplicate_attempt_blocked',
+                                    decisionId: decision.decisionId,
+                                    company: job.company,
+                                    title: job.title,
+                                });
+                                continue;
+                            }
+                            const latest = await confirmCurrentPlan(job, decision);
+                            const autoMode = config.deliveryMode === 'auto';
+                            const result = platform === 'job51'
+                                ? await execute51JobApplication(job, decision, autoMode, card)
+                                : await executeZhaopinApplication(job, decision, latest);
+                            const completeResult = {
+                                ...result,
+                                decisionId: decision.decisionId,
+                                company: job.company,
+                                title: job.title,
+                                score: decision.score,
+                            };
+                            if (autoMode && result.success) {
+                                await recordLiveAttemptResult(completeResult);
+                                current = {...current, liveSent: Number(current.liveSent || 0) + 1};
+                                await saveState(current);
+                                await addLog(`${/^application_/.test(result.mode || '') ? '自动投递成功' : '自动沟通成功'}：[${job.company}] ${job.title}｜${result.detail || '已完成真实操作'}`);
+                                const nextDelay = 3500 + Math.floor(Math.random() * 3000);
+                                await addLog(`将在 ${(nextDelay / 1000).toFixed(1)} 秒后继续，避免连续快速操作`);
+                                await sleep(nextDelay);
+                                continue;
+                            }
+                            if (autoMode && result.safeSkip) {
+                                await recordLiveAttemptResult(completeResult);
+                                await addLog(`已安全跳过：[${job.company}] ${job.title}｜${result.reason}`);
+                                continue;
+                            }
+                            await finishLiveAttempt(current, completeResult);
+                            return;
+                        }
+                    }
+                    if (platform === 'job51') {
+                        await addLog(`本页处理 ${roundProcessed} 个岗位，确认真实 ID ${resolvedJob51Ids} 个，完成评分 ${scoredJob51Count} 个，信息不足 ${roundProcessed - scoredJob51Count} 个`);
+                    }
+                    current = await waitIfPaused();
+                    if (job51CacheChanged) {
+                        current = {...current, job51Details: Object.fromEntries([...job51Details].slice(-100))};
+                        await saveState(current);
+                    }
+                    if (keywordRemaining(current, maxJobs) > 0 && await advanceResultsPage(current)) return;
+                    if (!roundProcessed && !Number(current.pageAdvanceCount || 0)) {
+                        await logAction({action: 'platform_dom_diagnostics', diagnostics: collectListDiagnostics()});
+                        await logAction({action: 'platform_structure_diagnostics', diagnostics: collectStructureDiagnostics()});
+                        await addLog(`页面诊断：${pageDiagnostics()}`);
+                        throw new Error('找到了疑似列表元素，但没有提取到有效岗位名称和链接');
+                    }
+                    const nextIndex = Number(current.keywordIndex || 0) + 1;
+                    if (nextIndex >= keywords.length) {
+                        await finishRun(current, `全部关键词${config.executionMode === 'test' ? '测试' : '正式扫描'}完成：已检查 ${current.totalProcessed || 0} 个岗位`, config);
+                        return;
+                    }
+                    const next = {...current, phase: 'search', keywordIndex: nextIndex, pageAdvanceCount: 0};
+                    await saveState(next);
+                    await divider();
+                    await addLog('当前关键词处理完成，准备切换下一个关键词');
+                    await sleep(1200);
+                    // 等当前一轮释放运行锁后，再进入下一关键词。
+                    setTimeout(() => runEngine(), 0);
+                };
+
+                const runEngine = async () => {
+                    if (running) return;
+                    running = true;
+                    try {
+                        let state = await readState();
+                        if (!state.active || state.paused) return;
+                        if (state.ownerId && state.ownerId !== INSTANCE_ID) return;
+                        const config = await requestLocal('/client-config');
+                        if (config.strategyConfirmed === false) throw new Error('请先在本地控制台填写关键词并保存');
+                        if (!config.strategyRevision) throw new Error('请更新并重启本地控制台');
+                        if (state.strategyRevision && state.strategyRevision !== config.strategyRevision) {
+                            throw new Error('规则已更新，请重新开始');
+                        }
+                        await syncLiveAttemptReset();
+                        if (!['test', 'live'].includes(config.executionMode)) throw new Error('控制台运行模式无效');
+                        if (config.executionMode === 'live' && !['zhaopin', 'job51'].includes(platform)) {
+                            throw new Error('当前平台尚未开放真实操作，请切换回“测试模式”');
+                        }
+                        if (config.executionMode === 'live' && config.platforms?.[platform]?.enabled !== true) {
+                            throw new Error(`${definition.name}未开启自动发送，请在控制台勾选该平台，或切换为只筛选`);
+                        }
+                        if (!state.modeAnnounced) {
+                            await addLog(config.executionMode === 'test' ? '只筛选，不发送' : '自动发送，将投递符合条件的岗位');
+                            state = {...state, modeAnnounced: true, strategyRevision: config.strategyRevision};
+                            await saveState(state);
+                        }
+                        const configuredKeywords = Array.isArray(config.tags) ? config.tags.map(clean).filter(Boolean) : [];
+                        const keywordMap = new Map();
+                        for (const keyword of configuredKeywords) {
+                            const identity = normalizeIdentity(keyword);
+                            if (identity && !keywordMap.has(identity)) keywordMap.set(identity, keyword);
+                        }
+                        const keywords = Array.from(keywordMap.values());
+                        if (!keywords.length) throw new Error('控制台没有配置搜索关键词');
+                        if (!state.keywordsAnnounced) {
+                            const mergedCount = configuredKeywords.length - keywords.length;
+                            await addLog(`本次共 ${keywords.length} 轮有效搜索词${mergedCount ? `（已合并 ${mergedCount} 个仅空格或标点不同的重复词）` : ''}`);
+                            state = {...state, keywordsAnnounced: true};
+                            await saveState(state);
+                        }
+                        const configuredMax = Number(config.frontend?.maxJobsPerKeyword || 0);
+                        const maxJobs = configuredMax > 0 ? configuredMax : DEFAULT_MAX_JOBS_PER_KEYWORD;
+                        if (state.phase === 'search') {
+                            const keyword = keywords[Math.min(Number(state.keywordIndex || 0), keywords.length - 1)];
+                            await divider();
+                            await addLog(`开始第 ${Number(state.keywordIndex || 0) + 1} 轮`);
+                            state = await applySearch(keyword, state);
+                        }
+                        if (state.phase === 'collect') {
+                            await processCurrentKeyword(config, state, keywords, maxJobs);
+                        }
+                    } catch (error) {
+                        if (!['运行已停止', '运行已由新页面接管'].includes(error.message)) {
+                            await addLog(`运行停止：${error.message}`);
+                            await logAction({action: 'platform_test_failed', reason: error.message, url: location.href});
+                        }
+                        if (error.message === '运行已由新页面接管') return;
+                        const state = await readState();
+                        if (state.ownerId && state.ownerId !== INSTANCE_ID) return;
+                        const stopped = {...state, active: false, paused: false, phase: 'failed', reason: error.message};
+                        await saveState(stopped);
+                        setRunButton(stopped);
+                    } finally {
+                        running = false;
+                    }
+                };
+
+                const handleRunClick = async () => {
+                    let state = await readState();
+                    if (state.active && state.ownerId && state.ownerId !== INSTANCE_ID) {
+                        if (!window.confirm('此平台已有任务。结束之前的任务，在当前页面重新开始？')) return;
+                        state = {};
+                    }
+                    if (state.active && !state.paused) {
+                        pauseCount += 1;
+                        state = {...state, paused: true};
+                        await gmSet(RUN_STATE_KEY + ':pause', {startedAt: state.startedAt, paused: true});
+                        setRunButton(state);
+                        await addLog('暂停中...');
+                        return;
+                    }
+                    if (state.active && state.paused) {
+                        state = {...state, paused: false};
+                        await gmSet(RUN_STATE_KEY + ':pause', {startedAt: state.startedAt, paused: false});
+                        setRunButton(state);
+                        await addLog('继续运行');
+                        await runEngine();
+                        return;
+                    }
+                    state = {
+                        active: true,
+                        paused: false,
+                        platform,
+                        phase: 'search',
+                        keywordIndex: 0,
+                        totalProcessed: 0,
+                        keywordProcessed: {},
+                        pageAdvanceCount: 0,
+                        liveSent: 0,
+                        seenByKeyword: {},
+                        ownerId: INSTANCE_ID,
+                        startedAt: Date.now(),
+                        modeAnnounced: false,
+                        keywordsAnnounced: false,
+                    };
+                    await saveState(state, {takeOver: true});
+                    setRunButton(state);
+                    await addLog('--程序启动--');
+                    await addLog(`平台：${definition.name}｜脚本版本：${SCRIPT_VERSION}｜${authState()}｜正在读取控制台运行模式`);
+                    await runEngine();
+                };
+
+                (async () => {
+                    if (platform === 'job51_campus') return show51JobCampusNotice();
+                    if (await run51JobApplicationWorker()) return;
+                    if (await runDetailWorker()) return;
+                    if (location.hash.startsWith('#goodjobs-detail=')) return;
+                    if (platform === 'job51' && location.hostname === 'jobs.51job.com') return;
+                    ui = createPanel();
+                    renderLogs(await gmGet(LOG_KEY, []));
+                    ui.clearBtn.addEventListener('click', clearLogs);
+                    ui.runBtn.addEventListener('click', handleRunClick);
+                    let state = await readState();
+                    // 只有脚本刚发起的同词结果页跳转可以续跑。手动打开主页或详情页不抢占任务。
+                    let ownedState = {};
+                    if (canContinueNavigation(state)) {
+                        ownedState = {...state, pendingNavigation: false, navigationTarget: '', ownerId: INSTANCE_ID};
+                        await saveState(ownedState, {takeOver: true});
+                    } else if (state.active && navigationType() === 'reload') {
+                        await addLog('检测到手动刷新，当前页面不会自动运行。点击“开始”可重新启动');
+                    }
+                    setRunButton(ownedState);
+                    if (ownedState.active && !ownedState.paused) {
+                        await addLog('页面已加载，继续当前任务');
+                        await runEngine();
+                    } else if (!ownedState.active && !(await gmGet(LOG_KEY, [])).length) {
+                        await addLog(`${definition.name}：等待开始，运行模式以本地控制台设置为准`);
+                    }
+                })();
+            })();
         }
-    };
-    if (isBoss) run("// ==UserScript==\n// @name         goodJobs\n// @namespace    http://tampermonkey.net/\n// @version      2026-10-03\n// @description  goodJobs篡改猴插件\n// @match        https://www.zhipin.com/*\n// @icon         https://www.google.com/s2/favicons?sz=64&domain=zhipin.com\n// @grant        GM_xmlhttpRequest\n// @connect      127.0.0.1\n// ==/UserScript==\n\n(function () {\n    'use strict';\n    function createKeywordBudget(limit) {\n        const counts = new Map();\n        const cap = Math.max(1, Number(limit) || 20);\n        return {\n            remaining: keyword => Math.max(0, cap - (counts.get(keyword) || 0)),\n            record(keyword) { counts.set(keyword, (counts.get(keyword) || 0) + 1); },\n            complete(keyword) { counts.set(keyword, cap); },\n            next(keywords, currentIndex) {\n                for (let step = 1; step <= keywords.length; step++) {\n                    const index = (currentIndex + step) % keywords.length;\n                    if (this.remaining(keywords[index]) > 0) return index;\n                }\n                return -1;\n            },\n        };\n    }\n    if (typeof module !== 'undefined' && module.exports) {\n        module.exports = {createKeywordBudget};\n        return;\n    }\n\n    // 配置项\n    const OPTIONS = {\n        resumeIndex: 0, // 第几份简历，从 0 开始递增\n        serverHost: 'http://127.0.0.1:8000', // 本地服务的主机地址\n        thread: 50, // 分数阈值，低于这个就不发消息了\n        timestampTimeout: 3000, // 时间戳过期时间，单位毫秒，根据当前网络设定，建议不要太大。\n        onlyGreet: true, // 产品只筛选和打招呼，不处理后续聊天或自动发送简历\n        manualFilterWaitMs: 10000, // 每轮搜索后留给用户手动筛选的时间\n        roundRestartDelayMs: 2000, // 本轮结束后，启动下一轮前的缓冲时间\n        maxEmptyRounds: 3, // 连续多少轮没有拿到新岗位后停止，避免空转\n        detailTimeout: 20000, // 获取职位详情超时时间\n        greetTimeout: 30000, // 打招呼页加载并回传结果的最长等待时间\n        openChatViewAfterGreet: true, // Boss沟通接口成功后打开只读聊天窗口\n        preloadScrollPixels: 180, // 岗位预加载：每轮下滑像素\n        preloadScrollWaitMs: 450, // 岗位预加载：每轮等待毫秒数\n        preloadStableRoundsLimit: 24, // 岗位预加载：连续多少轮无增长后结束\n        preloadMaxRounds: 300, // 岗位预加载：最多滑动多少轮\n        maxJobsPerRound: 20, // 每轮最多实际评分多少个岗位，0 表示不限制\n        maxJobsPerKeyword: 20, // 每个搜索词在本次启动最多查看的岗位数\n        jobHistoryExpireDays: 7, // 已检查岗位在多少天内跳过，0 表示关闭跨次去重\n        jobHistoryResetToken: '', // 修改为一个新值时，仅自动清空一次岗位历史\n        companyBlockKeywords: [], // 公司名称黑名单，命中后不评分、不打招呼\n        preloadActivateCardEvery: 0, // 预加载时每隔多少轮尝试轻点一次左侧岗位卡片，0 表示关闭\n        preloadActivateCardWaitMs: 250, // 轻点岗位卡片后的额外等待时间\n    };\n\n    // 元素选择器\n    const SELECTORS = {\n        ZHIPIN: {\n            SEARCH: {\n                SEARCHINPUT: 'input', // 搜索框\n                SEARCHBTN: '.search-btn', // 搜索按钮\n                JOBLISTCTN: '.job-list-container', // 职位列表容器\n                JOBLIST: '.rec-job-list', // 职位列表\n                JOBCARD: '.job-card-box', // 左侧岗位卡片\n                JOBHREFS: '.job-card-box .job-name', // 职位链接\n                COMPANY: '.company-name, .company-info a[href*=\"/gongsi/\"], .company-info a[href*=\"/company/\"]', // 仅取明确的公司字段或公司链接\n            },\n            DETAIL: {\n                STARTCHAT: '.btn-startchat', // 开始聊天按钮\n                NAMEBOX: '.name', // 职位名称盒子\n                JOBNAME: 'h1', // 职位名称\n                SALARY: '.salary', // 职位薪资\n                DETAIL: '.job-sec-text', // 职位详情\n                COMPANY: '.job-detail-company .company-name, .job-detail-company a[href*=\"/gongsi/\"], .job-detail-company a[href*=\"/company/\"], .sider-company .company-name, .sider-company a[href*=\"/gongsi/\"], .sider-company a[href*=\"/company/\"]', // 招聘企业字段；招聘者所属机构单独从招聘者卡片提取\n                CHATURL: 'redirect-url', // 聊天链接\n            },\n            CHAT: {\n                // 聊天\n                CHATINPUT: '#chat-input', // 聊天输入框\n                MSGSEND: '.btn-send', // 消息发送按钮\n                // 聊天记录\n                HISTORYCTN: '.chat-message', // 聊天记录容器\n                USEFULMSG: '.item-friend,.item-myself', // 有效的文字聊天记录项\n                MSGCONTENT: '.message-content .text', // 聊天记录内容\n                // 职位\n                JOBEL: '*[ka=geek_chat_job_detail]', // 职位元素\n                JOBCITY: '.city', // 职位城市\n                // 简历\n                RESUMESEND: '.toolbar-btn.tooltip.tooltip-top', // 简历发送按钮\n                RESUMEMODAL: '.panel-resume', // 简历发送弹窗，有的时候简历按钮点击会出来一个小弹窗\n                RESUMEMODALCONFIRM: '.btn-sure-v2', // 简历发送弹窗确认按钮\n                RESUMELIST: '.resume-list', // 简历列表\n                RESUMELISTITEM: 'li', // 简历列表项\n                RESUMESENDCONFIRM: '.btn-confirm', // 简历发送确认按钮\n                // 联系人\n                CONTACTLISTEMPTY: '.no-data', // 联系人列表为空\n                CONTACTLIST: '.user-list-content', // 联系人列表\n                CONTACTLISTITEM: 'li', // 联系人列表项\n                NEWMSGNOTICE: '.notice-badge', // 新消息通知图标\n                USERNAME: '.name-text', // 联系人名称\n            }\n        },\n    };\n\n    const cleanCompanyName = (value) => String(value || '')\n        .replace(/\\s+/g, ' ')\n        .replace(/^(公司名称|所属公司)[：:]?\\s*/, '')\n        .trim();\n\n    const invalidCompanyNames = new Set([\n        '公司', '公司信息', '企业', '企业信息', '工商信息',\n        '查看公司', '查看全部职位', '所属公司',\n    ]);\n\n    const isUsableCompanyName = (value) => {\n        const normalized = cleanCompanyName(value).toLowerCase();\n        return normalized.length >= 2 && !invalidCompanyNames.has(normalized);\n    };\n\n    const extractBossCardCompany = (card) => {\n        if (!card) return '';\n        for (const element of card.querySelectorAll(SELECTORS.ZHIPIN.SEARCH.COMPANY)) {\n            const name = cleanCompanyName(element.innerText || element.textContent);\n            if (isUsableCompanyName(name)) return name;\n        }\n        return '';\n    };\n\n    const extractRecruiterCompany = (recruiter) => {\n        const roleLine = String(recruiter?.querySelector('.boss-info-attr')?.innerText || '').trim();\n        const parts = roleLine.match(/^(.+?)\\s*[·•]\\s*(.+)$/);\n        if (!parts) return '';\n        const company = cleanCompanyName(parts[1]);\n        const role = parts[2].trim();\n        const recruiterName = String(recruiter.innerText || '').split('\\n')[0].trim();\n        if (!isUsableCompanyName(company) || company === recruiterName || company.length > 80) return '';\n        if (!/猎头|代招|招聘|人事|HR|工程师|算法|技术|创始人|合伙人|CEO|CTO|经理|主管|负责人|总监|运营|产品|销售/i.test(role)) return '';\n        return company;\n    };\n\n    // 搜索路径\n    const SEARCHPATH = {\n        zhipin: '/web/geek/job',\n    };\n\n    // 白名单\n    const WHITELIST = {\n        zhipin: {\n            deatil: '/job_detail',\n            chat: '/web/geek/chat'\n        },\n    };\n\n    // 工具\n    const tools = {\n        inWhiteList: function (pathObj) {\n            return Object.values(pathObj).some((path) => location.pathname.startsWith(path));\n        },\n        endlessFind: function (selector) {\n            return new Promise((resolve, reject) => {\n                // 初始立即检查元素是否存在\n                let element;\n                try {\n                    element = document.querySelector(selector);\n                } catch (e) {\n                    reject(e); // 处理无效选择器\n                    return;\n                }\n                if (element) {\n                    resolve(element);\n                    return;\n                }\n\n                // 设置超时\n                const timeoutId = setTimeout(() => {\n                    observer.disconnect();\n                    reject(new Error('未找到目标元素'));\n                }, 10000);\n\n                // 定义MutationObserver回调\n                const observer = new MutationObserver((_, obs) => {\n                    try {\n                        const el = document.querySelector(selector);\n                        if (el) {\n                            obs.disconnect();\n                            clearTimeout(timeoutId);\n                            resolve(el);\n                        }\n                    } catch (e) {\n                        obs.disconnect();\n                        clearTimeout(timeoutId);\n                        reject(e);\n                    }\n                });\n\n                // 开始观察整个文档的DOM变化\n                observer.observe(document.documentElement, {\n                    childList: true,\n                    subtree: true\n                });\n            });\n        },\n        inputText: function (el, text) {\n            el.value = text;\n            el.dispatchEvent(new Event('input', { bubbles: true }));\n        },\n        asyncSleep(ms) {\n            return new Promise((resolve) => {\n                // 创建一个 Blob 对象，包含 Web Worker 的代码\n                const workerCode = `self.addEventListener('message', function(e) {\n                    const delay = e.data;\n                    setTimeout(function() {\n                        self.postMessage('done');\n                    }, delay);\n                });`;\n\n                const blob = new Blob([workerCode], { type: 'application/javascript' });\n                const workerUrl = URL.createObjectURL(blob);\n\n                const worker = new Worker(workerUrl);\n                worker.onmessage = function () {\n                    resolve();\n                    worker.terminate(); // 使用后终止worker\n                    URL.revokeObjectURL(workerUrl); // 释放对象URL\n                };\n                worker.postMessage(ms);\n            });\n        },\n        getTimestamp(key) {\n            return Number(localStorage.getItem(key));\n        },\n        openTabNSetTimestamp(href, key, self = false) {\n            localStorage.setItem(key, new Date().getTime());\n            window.open(href, self ? '_self' : key);\n        },\n    };\n\n    /**\n     * 横幅\n     * @param {string} text 显示的文本\n     */\n    function banner(text) {\n        const el = document.createElement('div');\n        el.style.cssText = `\n                position: fixed;\n                top: 60px;\n                left: 50%;\n                transform: translateX(-50%);\n                z-index: 9999;\n                background-color: rgba(0,0,0,.5);\n                padding: 4px 20px;\n                text-align: center;\n                border-radius: 8px;\n                color: #fff;\n        `;\n        el.innerText = text;\n        document.body.appendChild(el);\n        setTimeout(function () {\n            el.remove();\n        }, 3000);\n    }\n\n    /**\n     * 转换时间\n     * @param {number} seconds 秒数\n     * @returns {string} 转换后的时间字符串\n     */\n    function convertTime(seconds) {\n        const hours = Math.floor(seconds / 3600);\n        const minutes = Math.floor((seconds % 3600) / 60);\n        const secs = seconds % 60;\n\n        return `${hours.toString().padStart(2, 0)\n            } : ${minutes.toString().padStart(2, 0)\n            } : ${secs.toFixed(0).padStart(2, 0)\n            }`;\n    }\n\n\n    class WebBroadcastError extends Error {\n        constructor(code, message) {\n            super(message);\n            this.code = code;\n            this.name = 'WebBroadcastError';\n        }\n    }\n\n    class WebBroadcast {\n        static ID_COUNTER = 0; // 自增序列，避免时间戳冲突\n\n        /**\n         * @param {string} name 频道名称\n         * @param {string} target 当前页面标识\n         * @param {object} [options] 配置项\n         * @param {number} [options.retry=3] 发送失败重试次数\n         * @param {number} [options.retryInterval=1000] 重试间隔(毫秒)\n         */\n        constructor(name, target, options = {}) {\n            this.name = name;\n            this.target = target;\n            this.retry = options.retry ?? 3;\n            this.retryInterval = options.retryInterval ?? 1000;\n            this.evts = {};\n            this.pendingResponses = {};\n            this.pendingReceives = {};\n\n            // 初始化通信通道\n            this.initChannel();\n        }\n\n        /* -------------------- 核心通信逻辑 -------------------- */\n        initChannel() {\n            // 优先使用 BroadcastChannel\n            if (typeof BroadcastChannel !== 'undefined') {\n                this.setupBroadcastChannel();\n            } else {\n                this.setupStorageFallback();\n            }\n            window.addEventListener('beforeunload', () => this.destroy());\n        }\n\n        setupBroadcastChannel() {\n            this.channelType = 'broadcast';\n            this.channel = new BroadcastChannel(this.name);\n            this.channel.addEventListener('message', this.handleMessage.bind(this));\n            this.channel.addEventListener('messageerror', (e) => {\n                this.emitError('MESSAGE_ERROR', '消息解析失败', e);\n            });\n        }\n\n        setupStorageFallback() {\n            this.channelType = 'storage';\n            this.storageKey = `web_broadcast_${this.name}`;\n\n            // 监听 storage 事件\n            window.addEventListener('storage', (e) => {\n                if (e.key === this.storageKey && e.newValue) {\n                    const message = JSON.parse(e.newValue);\n                    this.handleMessage({ data: message });\n                }\n            });\n        }\n\n        handleMessage(e) {\n            const resp = e.data;\n            if (![this.target, 'all'].includes(resp.to)) return;\n\n            // 处理事件监听\n            if (this.evts[resp.type]) {\n                Promise.resolve().then(() => this.evts[resp.type](resp.from, resp.data));\n            }\n\n            // 处理 receive 等待\n            const receiveKey = `${resp.from}-${resp.type}`;\n            if (this.pendingReceives[receiveKey]) {\n                const pending = this.pendingReceives[receiveKey];\n                pending.resolve(resp.data);\n                clearTimeout(pending.timer);\n                delete this.pendingReceives[receiveKey];\n            }\n\n            // 处理 sendAndReceive 响应\n            if (this.pendingResponses[resp.data?.requestId]) {\n                const pending = this.pendingResponses[resp.data.requestId];\n                pending.resolve(resp.data);\n                clearTimeout(pending.timer);\n                delete this.pendingResponses[resp.data.requestId];\n            }\n        }\n\n        /* -------------------- 消息收发方法 -------------------- */\n        send(to, type, data = null, attempt = 0) {\n            const message = { from: this.target, to, type, data };\n\n            return new Promise((resolve, reject) => {\n                try {\n                    if (this.channelType === 'broadcast') {\n                        this.channel.postMessage(message);\n                    } else {\n                        // storage 方案需要先写入再删除，触发事件\n                        localStorage.setItem(this.storageKey, JSON.stringify(message));\n                        localStorage.removeItem(this.storageKey);\n                    }\n                    resolve();\n                } catch (err) {\n                    if (attempt < this.retry) {\n                        setTimeout(() => this.send(to, type, data, attempt + 1), this.retryInterval);\n                    } else {\n                        this.emitError('SEND_FAILED', `消息发送失败: ${type}`, err);\n                        reject(`消息发送失败: ${type}, ${err.message}`);\n                    }\n                }\n            });\n        }\n\n        receive(from, type, timeout = 30000) {\n            const key = `${from}-${type}`;\n            return new Promise((resolve, reject) => {\n                const timer = setTimeout(() => {\n                    reject(new WebBroadcastError('TIMEOUT', `接收超时: ${type}`));\n                    delete this.pendingReceives[key];\n                }, timeout);\n\n                this.pendingReceives[key] = { resolve, reject, timer };\n            });\n        }\n\n        sendAndReceive(to, type, data = null, timeout = 30000) {\n            const requestId = this.generateRequestId();\n            const responseType = `${type}_response`;\n\n            return new Promise((resolve, reject) => {\n                const timer = setTimeout(() => {\n                    reject(new WebBroadcastError('TIMEOUT', `请求超时: ${type}`));\n                    delete this.pendingResponses[requestId];\n                }, timeout);\n\n\n                this.pendingResponses[requestId] = { resolve, reject, timer };\n                // 发送时携带 responseType\n                this.send(to, type, { ...data, requestId, responseType });\n            });\n        }\n\n        reply(originalFrom, originalType, data, requestId, responseType) {\n            const finalResponseType = responseType || `${originalType}_response`;\n            return this.send(originalFrom, finalResponseType, { ...data, requestId });\n        }\n\n        /* -------------------- 工具方法 -------------------- */\n        generateRequestId() {\n            const time = Date.now().toString(36);\n            const random = Math.random().toString(36).slice(2, 6);\n            WebBroadcast.ID_COUNTER = (WebBroadcast.ID_COUNTER + 1) % 0xfff;\n            return `${time}-${random}-${WebBroadcast.ID_COUNTER.toString(36).padStart(2, '0')}`;\n        }\n\n        emitError(code, message, error) {\n            const err = new WebBroadcastError(code, `${message}: ${error?.message || error}`);\n            console.error(err);\n            if (this.evts['error']) {\n                this.evts['error'](code, err.message);\n            }\n        }\n\n        on(evt, fn) {\n            if (typeof fn !== 'function') throw new Error('回调必须是函数');\n            this.evts[evt] = fn;\n        }\n\n        off(evt) {\n            delete this.evts[evt];\n        }\n\n        destroy() {\n            if (this.channel) {\n                this.channel.close();\n            }\n            window.removeEventListener('storage', this.handleMessage);\n            this.pendingResponses = {};\n            this.pendingReceives = {};\n        }\n    }\n\n    // api请求\n    class Api {\n        constructor() { }\n\n        /**\n         * 封装请求\n         * @param {string} path 请求路径\n         * @param {string} method 请求方法\n         * @param {any} data 请求数据\n         * @returns {Promise<any>} 请求结果\n         */\n        __http(path, method = 'GET', data = null) {\n            const start = performance.now();\n            return new Promise(async (resolve, reject) => {\n                GM.xmlHttpRequest({\n                    method: method,\n                    url: OPTIONS.serverHost + path,\n                    headers: {\n                        'Content-Type': 'application/json',\n                    },\n                    data: data,\n                    timeout: 1000 * 60 * 10,\n                })\n                    .then(resp => {\n                        if (resp.status != 200) {\n                            banner(`请求失败: ${resp.status}`);\n                            reject(resp.status);\n                            return;\n                        }\n                        resolve(JSON.parse(resp.response));\n                    })\n                    .catch((err) => {\n                        banner('请求出错');\n                        reject(`请求出错: ${JSON.stringify(err)}`);\n                    });\n            });\n        }\n\n        /**\n         * 获取自我介绍\n         */\n        getIntroduce() {\n            return new Promise((resolve, reject) => this.__http('/get-introduce').then(res => {\n                resolve(res.introduce);\n            }).catch(reject));\n        }\n\n        /**\n         * 获取标签\n         */\n        getTags() {\n            return new Promise((resolve, reject) => this.__http('/tags').then(res => {\n                resolve(res.tags);\n            }).catch(reject));\n        }\n\n        /**\n         * 获取前端运行配置\n         */\n        getClientConfig() {\n            return new Promise((resolve, reject) => this.__http('/client-config').then(resolve).catch(reject));\n        }\n\n        getJobHistoryControl() {\n            return new Promise((resolve, reject) => this.__http('/api/job-history/control').then(resolve).catch(reject));\n        }\n\n        /**\n         * 获取职位匹配度\n         * @param {string} title 职位标题\n         * @param {string} salary 薪资范围\n         * @param {string} detail 职位描述\n         * @param {string} company 公司名称\n         */\n        getJobScore(title, salary, detail, company = '', companyType = '', recruiterCompany = '') {\n            const data = { platform: 'boss', title, company, companyType, recruiterCompany, salary, detail };\n            return new Promise((resolve, reject) => {\n                this.__http('/get-job-score', 'POST', JSON.stringify(data)).then(resolve).catch(reject);\n            });\n        }\n\n        /**\n         * 回复消息\n         * @param {string} msgs 消息记录\n         */\n        reply(msgs) {\n            return new Promise((resolve, reject) => {\n                this.__http('/reply', 'POST', JSON.stringify(msgs)).then(res => {\n                    resolve(res);\n                }).catch(reject);\n            });\n        }\n\n        /**\n         * 判断是否需要简历\n         * @param {string} msgs 消息记录\n         */\n        isNeedResume(msgs) {\n            return new Promise((resolve, reject) => {\n                this.__http('/is-need-resume', 'POST', JSON.stringify(msgs)).then(res => {\n                    resolve(res.need);\n                }).catch(reject);\n            });\n        }\n\n        /**\n         * 判断是否需要作品集\n         * @param {string} msgs 消息记录\n         */\n        isNeedWorks(msgs) {\n            return new Promise((resolve, reject) => {\n                this.__http('/is-need-works', 'POST', JSON.stringify(msgs)).then(res => {\n                    resolve(res.need);\n                }).catch(reject);\n            });\n        }\n\n        /**\n         * 记录动作日志\n         * @param {object} payload 动作信息\n         */\n        logAction(payload) {\n            return new Promise((resolve, reject) => {\n                this.__http('/log-action', 'POST', JSON.stringify(payload)).then(resolve).catch(reject);\n            });\n        }\n    }\n\n    // 日志记录\n    class Logger {\n        constructor(startFn, pauseFn) {\n            // 校验函数\n            if (startFn && !Function.prototype.isPrototypeOf(startFn)) {\n                throw new Error('参数错误，startFn应为函数');\n            }\n            if (pauseFn && !Function.prototype.isPrototypeOf(pauseFn)) {\n                throw new Error('参数错误，pauseFn应为函数');\n            }\n            // 创建元素\n            const ctn = document.createElement('div');\n            const btnBox = document.createElement('div');\n            const clearBtn = document.createElement('div');\n            const runBtn = document.createElement('div');\n            const foldBtn = document.createElement('div');\n            const msgList = document.createElement('div');\n            ctn.style.cssText = `\n                position: fixed;\n                bottom: 16px;\n                left: 16px;\n                width: 380px;\n                background-color: rgba(0, 0, 0, 0.5);\n                color: #fff;\n                z-index: 9999;\n                font-size: 14px;\n                border-radius: 10px;\n            `;\n            btnBox.style.cssText = `\n                width: 380px;\n                height: 32px;\n                display: flex;\n                align-items: center;\n                justify-content: flex-end;\n            `;\n            clearBtn.style.cssText = runBtn.style.cssText = foldBtn.style.cssText = `\n                width: 60px;\n                height: 32px;\n                line-height: 32px;\n                text-align: center;\n                cursor: pointer;\n            `;\n            msgList.style.cssText = `\n                width: 380px;\n                height: 240px;\n                padding: 2px 12px 8px;\n                overflow-y: auto;\n                display: flex;\n                flex-direction: column;\n                gap: 4px;\n            `;\n            clearBtn.innerText = \"清空\";\n            runBtn.innerText = \"开始\";\n            foldBtn.innerText = \"收起\";\n            document.body.appendChild(ctn);\n            ctn.appendChild(btnBox);\n            btnBox.appendChild(clearBtn);\n            btnBox.appendChild(runBtn);\n            btnBox.appendChild(foldBtn);\n            ctn.appendChild(msgList);\n            this.ctn = ctn;\n            this.list = msgList;\n            this.runBtn = runBtn;\n            this.clearBtn = clearBtn;\n            this.__startFn = startFn || (() => void 0);\n            this.__pauseFn = pauseFn || (() => void 0);\n            this.__pause = true;\n            clearBtn.addEventListener('click', () => this.clear());\n            runBtn.addEventListener('click', () => {\n                this.__pause = !this.__pause;\n                if (this.__pause) {\n                    runBtn.innerText = \"继续\";\n                    this.__pauseFn();\n                } else {\n                    runBtn.innerText = \"暂停\";\n                    this.__startFn();\n                }\n            });\n            foldBtn.addEventListener('click', () => {\n                if (foldBtn.innerText === \"展开\") {\n                    msgList.style.height = \"240px\";\n                    foldBtn.innerText = \"收起\";\n                } else {\n                    msgList.style.height = \"32px\";\n                    this.list.scrollTop = this.list.scrollHeight;\n                    foldBtn.innerText = \"展开\";\n                }\n            });\n        }\n\n        add(message) {\n            const item = document.createElement('div');\n            item.textContent = message;\n            this.list.appendChild(item);\n            this.list.scrollTop = this.list.scrollHeight;\n        }\n\n        divider() {\n            const item = document.createElement('div');\n            item.style.cssText = `\n                width: 100%;\n                border-top: 1px dashed rgba(255, 255, 255, 0.6);\n            `;\n            this.list.appendChild(item);\n            this.list.scrollTop = this.list.scrollHeight;\n        }\n\n        clear() {\n            while (this.list.firstChild) {\n                this.list.removeChild(this.list.firstChild);\n            }\n        }\n\n        finish() {\n            this.__pause = true;\n            this.runBtn.innerText = '开始';\n        }\n\n        remove() {\n            this.ctn.remove();\n        }\n    }\n\n    // boss 直聘\n    class Zhipin {\n        constructor() {\n            // 窗口标签\n            this.targets = {\n                search: \"__zhipin_search\",\n                detail: \"__zhipin_detail\",\n                chat: \"__zhipin_chat\",\n                chatGreet: \"__zhipin_chat_greet\",\n                chatView: \"__zhipin_chat_view\",\n            };\n            // 广播类型\n            this.bcTypes = {\n                // 全局\n                STATUS: \"status\",\n                RUN: 'run',\n                DIVIDER: 'divider',\n                INTRODUCE: 'introduce',\n                HEART_BEAT: 'heart-beat',\n                // 聊天页和职位详情页\n                GET_JOB_INFO: 'get-job-info',\n                SAY_HI: 'say-hi',\n            };\n            // 白名单\n            this.whiteList = WHITELIST.zhipin;\n            // 记录状态\n            this.pause = false;\n            this.tags = [];\n            this.introduce = ''\n        }\n\n        // 注册广播\n        __broadcast(target) {\n            this.broadcast = new WebBroadcast('__zhipin_broadcast', target);\n        }\n\n        // 搜索页\n        async __search(tagIdx) {\n            // api\n            const api = new Api();\n            // 记录开始时间\n            const start = new Date().getTime();\n            let count = 0;\n            let page = 0;\n            // 记录职位链接\n            let jobHrefs = [];\n            let elsLen = 0;\n            // 缓存\n            let started = false;\n            let pendingRoundRestart = false;\n            let roundTransitioning = false;\n            let currentRound = 0;\n            const emptyRoundsByKeyword = new Map();\n            let roundQueuedCount = 0;\n            let currentKeyword = '';\n            let currentTagIdx = -1;\n            let keywordBudget = createKeywordBudget(OPTIONS.maxJobsPerKeyword);\n            const processedJobHrefs = new Set();\n            const jobHistoryStorageKey = 'goodJobs.jobHistory.v1';\n            const jobHistoryResetStorageKey = 'goodJobs.jobHistoryResetToken.v1';\n            let jobHistory = null;\n            let jobHistoryControlTimer = null;\n            window.addEventListener('storage', (event) => {\n                if (event.key === jobHistoryStorageKey) jobHistory = null;\n            });\n\n            const getJobHistoryKey = (href) => {\n                try {\n                    const url = new URL(href, window.location.origin);\n                    const jobId = url.searchParams.get('jobId');\n                    if (jobId) return `jobId:${jobId}`;\n                    return `${url.origin}${url.pathname.replace(/\\/+$/, '')}`;\n                } catch (e) {\n                    return String(href || '').split('?')[0];\n                }\n            };\n\n            const saveJobHistory = () => {\n                try {\n                    localStorage.setItem(jobHistoryStorageKey, JSON.stringify(jobHistory || {}));\n                } catch (e) {\n                    console.log('保存岗位历史失败', e);\n                }\n            };\n\n            const loadJobHistory = () => {\n                if (jobHistory !== null) return jobHistory;\n                let stored = {};\n                try {\n                    stored = JSON.parse(localStorage.getItem(jobHistoryStorageKey) || '{}');\n                } catch (e) {\n                    stored = {};\n                }\n                const expireDays = Number(OPTIONS.jobHistoryExpireDays) || 0;\n                const cutoff = Date.now() - expireDays * 24 * 60 * 60 * 1000;\n                jobHistory = {};\n                if (expireDays > 0 && stored && typeof stored === 'object') {\n                    Object.entries(stored).forEach(([key, checkedAt]) => {\n                        if (Number(checkedAt) >= cutoff) jobHistory[key] = Number(checkedAt);\n                    });\n                }\n                saveJobHistory();\n                return jobHistory;\n            };\n\n            const wasRecentlyChecked = (href) => {\n                if ((Number(OPTIONS.jobHistoryExpireDays) || 0) <= 0) return false;\n                return Object.prototype.hasOwnProperty.call(loadJobHistory(), getJobHistoryKey(href));\n            };\n\n            const rememberCheckedJob = (href) => {\n                if ((Number(OPTIONS.jobHistoryExpireDays) || 0) <= 0) return;\n                // 重新合并一次存储，避免多个Boss页面互相覆盖岗位历史。\n                jobHistory = null;\n                loadJobHistory()[getJobHistoryKey(href)] = Date.now();\n                saveJobHistory();\n            };\n\n            const wasProcessedInCurrentRun = (href) => processedJobHrefs.has(getJobHistoryKey(href));\n\n            const applyJobHistoryResetToken = (incomingToken = OPTIONS.jobHistoryResetToken) => {\n                const resetToken = String(incomingToken || '').trim();\n                if (!resetToken) return false;\n                if (localStorage.getItem(jobHistoryResetStorageKey) === resetToken) return false;\n                localStorage.removeItem(jobHistoryStorageKey);\n                localStorage.setItem(jobHistoryResetStorageKey, resetToken);\n                jobHistory = null;\n                return true;\n            };\n\n            const startJobHistoryControlSync = () => {\n                if (jobHistoryControlTimer) return;\n                jobHistoryControlTimer = window.setInterval(async () => {\n                    try {\n                        const control = await api.getJobHistoryControl();\n                        if (applyJobHistoryResetToken(control?.resetToken)) {\n                            logger.add('已从控制台同步清空七天岗位去重记录');\n                        }\n                    } catch (e) {\n                        // 后台暂时不可用时保留本地记录，下次轮询自动重试。\n                    }\n                }, 3000);\n            };\n\n            // 日志启动暂停事件\n            const logger = new Logger(() => {\n                this.pause = false;\n                if (!started) return main();\n                if (pendingRoundRestart) {\n                    pendingRoundRestart = false;\n                    return startRound();\n                }\n                loop();\n            }, () => {\n                this.pause = true;\n            });\n\n            // 开始广播\n            const startBroadcast = () => {\n                this.__broadcast(this.targets.search);\n                // 接收聊天页的消息提醒\n                this.broadcast.on(this.bcTypes.STATUS, (from, data) => {\n                    if (from === this.targets.chat) {\n                        logger.add(data);\n                    }\n                });\n                // 发送自我介绍\n                this.broadcast.on(this.bcTypes.INTRODUCE, (from, data) => {\n                    this.broadcast.reply(\n                        from,\n                        this.bcTypes.INTRODUCE,\n                        { introduce: this.introduce },\n                        data.requestId,\n                        data.responseType\n                    );\n                });\n                // 分割线\n                this.broadcast.on(this.bcTypes.DIVIDER, () => {\n                    logger.divider();\n                });\n                // 监听聊天页\n                chatListener();\n                // 心跳监听\n                heartBeatListener();\n            };\n\n            // 执行搜索\n            const search = async (kw) => {\n                try {\n                    const input = await tools.endlessFind(SELECTORS.ZHIPIN.SEARCH.SEARCHINPUT);\n                    const btn = await tools.endlessFind(SELECTORS.ZHIPIN.SEARCH.SEARCHBTN);\n                    tools.inputText(input, kw);\n                    btn.click();\n                } catch (e) {\n                    logger.add('搜索出错');\n                    throw new Error('搜索出错');\n                }\n            };\n\n            // 获取职位链接\n            const jobCompanyByHref = new Map();\n            const rememberCompanyFromCard = (jobLink) => {\n                if (!jobLink || !jobLink.href) return;\n                const card = jobLink.closest(SELECTORS.ZHIPIN.SEARCH.JOBCARD);\n                const company = extractBossCardCompany(card);\n                if (company) jobCompanyByHref.set(getJobHistoryKey(jobLink.href), company);\n            };\n            const getJobHrefs = async () => {\n                try {\n                    const jobUl = await tools.endlessFind(SELECTORS.ZHIPIN.SEARCH.JOBLIST);\n                    const aList = jobUl.querySelectorAll(SELECTORS.ZHIPIN.SEARCH.JOBHREFS);\n                    aList.forEach(rememberCompanyFromCard);\n                    const hrefs = Array.from(aList)\n                        .map(a => a.href)\n                        .slice(elsLen)\n                        .filter(href => !wasProcessedInCurrentRun(href) && !wasRecentlyChecked(href));\n                    return [hrefs, aList];\n                } catch (e) {\n                    logger.add('获取职位链接出错');\n                    throw new Error('获取职位链接出错');\n                }\n            };\n\n            const resetRoundState = () => {\n                jobHrefs = [];\n                elsLen = 0;\n                page = 0;\n                roundQueuedCount = 0;\n                clearPendingGreet();\n            };\n\n            const activatePreloadCard = async (round) => {\n                if (!OPTIONS.preloadActivateCardEvery || round % OPTIONS.preloadActivateCardEvery !== 0) return;\n                try {\n                    const jobUl = document.querySelector(SELECTORS.ZHIPIN.SEARCH.JOBLIST);\n                    if (!jobUl) return;\n                    const cards = Array.from(jobUl.querySelectorAll(SELECTORS.ZHIPIN.SEARCH.JOBCARD));\n                    if (!cards.length) return;\n                    const visibleCards = cards.filter(card => {\n                        const rect = card.getBoundingClientRect();\n                        return rect.top < window.innerHeight - 120 && rect.bottom > 120;\n                    });\n                    const targetCard = visibleCards[visibleCards.length - 1] || cards[cards.length - 1];\n                    if (!targetCard) return;\n                    targetCard.scrollIntoView({ block: 'center', behavior: 'smooth' });\n                    await tools.asyncSleep(120);\n                    targetCard.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window }));\n                    targetCard.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window }));\n                    targetCard.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));\n                    logger.add(`预加载第 ${round} 轮：已轻点左侧岗位卡片`);\n                    await tools.asyncSleep(OPTIONS.preloadActivateCardWaitMs);\n                } catch (e) {\n                    logger.add('预加载时轻点岗位卡片失败，已继续纯滚动');\n                }\n            };\n\n            // 下一页\n            const nextPage = async () => {\n                if (keywordBudget.remaining(currentKeyword) <= 0) {\n                    return false;\n                }\n                if (OPTIONS.maxJobsPerRound > 0 && roundQueuedCount >= OPTIONS.maxJobsPerRound) {\n                    logger.add(`本轮已达到 ${OPTIONS.maxJobsPerRound} 个岗位的测试上限`);\n                    return false;\n                }\n                while (true) {\n                    let hrefs, els;\n                    [hrefs, els] = await getJobHrefs();\n                    if (els.length === elsLen) {\n                        logger.add('没有更多职位了');\n                        return false;\n                    }\n                    elsLen = els.length;\n                    els[elsLen - 1].scrollIntoView();\n                    page++;\n                    logger.add(`开始浏览第 ${page} 页`);\n                    if (hrefs.length) {\n                        const remainingRoundSlots = OPTIONS.maxJobsPerRound > 0\n                            ? Math.max(0, OPTIONS.maxJobsPerRound - roundQueuedCount)\n                            : hrefs.length;\n                        const queuedHrefs = hrefs.slice(0, Math.min(remainingRoundSlots, keywordBudget.remaining(currentKeyword)));\n                        jobHrefs.push(...queuedHrefs);\n                        roundQueuedCount += queuedHrefs.length;\n                        logger.add(`本页新增 ${queuedHrefs.length} 个未处理岗位`);\n                        return true;\n                    }\n                    logger.add('本页新增岗位都已处理过，继续向下查找');\n                    await tools.asyncSleep(OPTIONS.preloadScrollWaitMs);\n                }\n            };\n\n            document.nextPage = nextPage\n            document.clearGoodJobsHistory = () => {\n                localStorage.removeItem(jobHistoryStorageKey);\n                jobHistory = {};\n                logger.add('已清空跨次岗位历史；刷新页面后可重新检查这些岗位');\n                return true;\n            };\n\n            let pendingGreetTimer = null;\n            let pendingGreetTitle = '';\n            let pendingGreetDecision = null;\n            let pendingGreetHref = '';\n\n            const clearPendingGreet = () => {\n                if (pendingGreetTimer) {\n                    clearTimeout(pendingGreetTimer);\n                    pendingGreetTimer = null;\n                }\n                pendingGreetTitle = '';\n                pendingGreetDecision = null;\n                pendingGreetHref = '';\n            };\n\n            const armPendingGreet = (title, decision = null, href = '') => {\n                clearPendingGreet();\n                pendingGreetTitle = title;\n                pendingGreetDecision = decision;\n                pendingGreetHref = href;\n                pendingGreetTimer = setTimeout(async () => {\n                    const timeoutTitle = pendingGreetTitle;\n                    const timeoutDecision = pendingGreetDecision;\n                    logger.add(`职位 [${timeoutTitle}] 打招呼超时，未写入岗位历史，可在下次运行时重试`);\n                    await logAction({\n                        action: 'greet_timeout',\n                        scene: 'search',\n                        title: timeoutTitle,\n                        score: timeoutDecision?.score ?? null,\n                        resumeIndex: timeoutDecision?.resumeIndex ?? OPTIONS.resumeIndex,\n                    });\n                    clearPendingGreet();\n                    loop();\n                }, OPTIONS.greetTimeout);\n            };\n\n            const handleRoundExhausted = async () => {\n                if (roundTransitioning) return;\n                roundTransitioning = true;\n                try {\n                    if (keywordBudget.remaining(currentKeyword) <= 0) {\n                        logger.add(`搜索词 [${currentKeyword}] 已查看到设定数量，切换下一个搜索词`);\n                        return startRound();\n                    }\n                    if (roundQueuedCount === 0) {\n                        emptyRoundsByKeyword.set(currentKeyword, (emptyRoundsByKeyword.get(currentKeyword) || 0) + 1);\n                        logger.add(`第 ${currentRound} 轮没有拿到新岗位（搜索词 [${currentKeyword}] 连续空轮 ${emptyRoundsByKeyword.get(currentKeyword)}/${OPTIONS.maxEmptyRounds}）`);\n                    } else {\n                        emptyRoundsByKeyword.set(currentKeyword, 0);\n                        logger.add(`第 ${currentRound} 轮已处理完当前加载岗位，准备进入下一轮`);\n                    }\n                    if (emptyRoundsByKeyword.get(currentKeyword) >= OPTIONS.maxEmptyRounds) {\n                        logger.add(`连续 ${OPTIONS.maxEmptyRounds} 轮没有新岗位，结束当前搜索词`);\n                        keywordBudget.complete(currentKeyword);\n                        return startRound();\n                    }\n                    await tools.asyncSleep(OPTIONS.roundRestartDelayMs);\n                    if (this.pause) {\n                        pendingRoundRestart = true;\n                        logger.add('当前已暂停，下一轮等待继续');\n                        return;\n                    }\n                    await startRound();\n                } finally {\n                    roundTransitioning = false;\n                }\n            };\n\n            const logAction = async (payload) => {\n                try {\n                    await api.logAction(payload);\n                } catch (e) {\n                    console.log('logAction failed', e);\n                }\n            };\n\n            const normalizeCompanyName = (value) => String(value || '')\n                .toLowerCase()\n                .replace(/[\\s·•（）()\\[\\]【】]/g, '');\n\n            const invalidCompanyNames = new Set([\n                '公司', '公司信息', '企业', '企业信息', '工商信息',\n                '查看公司', '查看全部职位', '所属公司',\n            ]);\n\n            const isUsableCompanyName = (value) => {\n                const normalized = normalizeCompanyName(value);\n                return normalized.length >= 2 && !invalidCompanyNames.has(normalized);\n            };\n\n            const getBlockedCompanyKeyword = (company) => {\n                const normalizedCompany = normalizeCompanyName(company);\n                if (!normalizedCompany || !Array.isArray(OPTIONS.companyBlockKeywords)) return '';\n                return OPTIONS.companyBlockKeywords.find((keyword) => {\n                    const normalizedKeyword = normalizeCompanyName(keyword);\n                    return normalizedKeyword && normalizedCompany.includes(normalizedKeyword);\n                }) || '';\n            };\n\n            // 获取职位信息\n            const getJobInfo = async (href) => {\n                // 必须先注册接收，再打开详情页；否则详情页加载较快时，\n                // 回传消息会早于 receive 注册并永久丢失。\n                const pendingInfo = this.broadcast.receive(\n                    this.targets.detail,\n                    this.bcTypes.GET_JOB_INFO,\n                    OPTIONS.detailTimeout\n                );\n                tools.openTabNSetTimestamp(href, this.targets.detail);\n                const info = await pendingInfo.catch(() => ({\n                    skip: true,\n                    skipReason: `获取职位详情超时（>${(OPTIONS.detailTimeout / 1000).toFixed(0)}s）`,\n                }));\n                const cardCompany = jobCompanyByHref.get(getJobHistoryKey(href)) || '';\n                const cardHasDifferentCompany = isUsableCompanyName(cardCompany)\n                    && normalizeCompanyName(cardCompany) !== normalizeCompanyName(info.recruiterCompany);\n                if (info.companyType === 'recruiter_agency' && cardHasDifferentCompany) {\n                    info.company = cardCompany;\n                    info.companyType = 'list_card_company';\n                } else if (!isUsableCompanyName(info.company)) {\n                    info.company = isUsableCompanyName(cardCompany) ? cardCompany : '';\n                    if (info.company) info.companyType = 'list_card_company';\n                }\n                return info;\n            };\n\n            // 添加到聊天列表\n            const addToChatList = async (url) => {\n                return new Promise((resolve, reject) => {\n                    fetch(url)\n                        .then(async resp => {\n                            if (!(resp.ok && resp.status === 200)) {\n                                const bodyText = await resp.text().catch(() => '');\n                                logger.add(`boss直聘网络连接出错: status=${resp.status}`);\n                                return reject(new Error(`http_${resp.status}:${bodyText.slice(0, 300)}`));\n                            }\n                            return resp.json();\n                        }).then(resp => {\n                            if (resp.code === 0) return resolve(resp);\n                            const msg = resp?.zpData?.bizData?.chatRemindDialog?.title || resp?.message || '未知错误';\n                            logger.add(`打招呼失败: ${msg}`);\n                            reject(new Error(`biz_fail:${msg}`));\n                        }).catch(err => {\n                            reject(err instanceof Error ? err : new Error(String(err)));\n                        });\n                });\n            };\n\n            // 打招呼监听\n            const greetListener = () => {\n                this.broadcast.on(this.bcTypes.SAY_HI, async (from, data) => {\n                    if (from !== this.targets.chatGreet) return;\n                    // 要自我介绍\n                    if (data.requestId) {\n                        this.broadcast.reply(\n                            from,\n                            this.bcTypes.SAY_HI,\n                            {\n                                introduce: pendingGreetDecision?.introduce || this.introduce,\n                                resumeIndex: pendingGreetDecision?.resumeIndex ?? OPTIONS.resumeIndex,\n                            },\n                            data.requestId,\n                            data.responseType\n                        );\n                        return;\n                    }\n                    // 告知结果\n                    const finalDecision = pendingGreetDecision;\n                    const finalTitle = pendingGreetTitle;\n                    const finalHref = pendingGreetHref;\n                    clearPendingGreet();\n                    if (data.success) {\n                        rememberCheckedJob(finalHref);\n                        logger.add(`打招呼成功`);\n                        await logAction({\n                            action: 'greet_sent',\n                            scene: 'search',\n                            title: finalTitle,\n                            resumeIndex: finalDecision?.resumeIndex ?? OPTIONS.resumeIndex,\n                        });\n                    }\n                    // 出错了\n                    else {\n                        logger.add(`打招呼失败`);\n                        await logAction({\n                            action: 'greet_failed',\n                            scene: 'search',\n                            title: finalTitle,\n                            resumeIndex: finalDecision?.resumeIndex ?? OPTIONS.resumeIndex,\n                        });\n                    }\n                    loop();\n                });\n            };\n\n            // 聊天页监听\n            const chatListener = () => {\n                this.broadcast.on(this.bcTypes.RUN, async (from, data) => {\n                    if (from !== this.targets.chat) return;\n                    if (data) {\n                        logger.divider();\n                        const hasNext = await nextPage();\n                        if (!hasNext) return handleRoundExhausted();\n                        loop();\n                    } else {\n                        logger.add(`消息处理出错，重试中...`);\n                        tools.openTabNSetTimestamp(this.whiteList.chat, this.targets.chat);\n                    }\n                });\n            };\n\n            // 心跳监听\n            const heartBeatListener = () => {\n                this.broadcast.on(this.bcTypes.HEART_BEAT, async (from, data) => {\n                    this.broadcast.reply(\n                        from,\n                        this.bcTypes.HEART_BEAT,\n                        { success: true },\n                        data.requestId,\n                        data.responseType\n                    );\n                });\n            }\n\n            // 循环\n            const loop = async () => {\n                try {\n                    // 如果暂停，则跳过\n                    if (this.pause) {\n                        logger.add('暂停中...');\n                        return;\n                    }\n                    logger.divider();\n                    // 判断职位链接是否为空\n                    if (jobHrefs.length === 0) {\n                        // 判断是否需要代聊天\n                        if (OPTIONS.onlyGreet) {\n                            const hasNext = await nextPage();\n                            if (!hasNext) return handleRoundExhausted();\n                            return loop();\n                        }\n                        logger.add('开始处理聊天消息');\n                        tools.openTabNSetTimestamp(this.whiteList.chat, this.targets.chat);\n                        return;\n                    }\n                    // 抽取第一个\n                    const href = jobHrefs.shift();\n                    // 队列建立后页面链接参数仍可能变化，因此在真正计数前再次判重。\n                    if (wasProcessedInCurrentRun(href) || wasRecentlyChecked(href)) {\n                        return loop();\n                    }\n                    const diff = (new Date().getTime() - start) / 1000;\n                    // 获取详情\n                    processedJobHrefs.add(getJobHistoryKey(href));\n                    keywordBudget.record(currentKeyword);\n                    logger.add(`| 浏览: ${++count} | 搜索词 [${currentKeyword}] 剩余: ${keywordBudget.remaining(currentKeyword)} | 队列: ${jobHrefs.length} | 平均: ${(diff / count).toFixed(0)}s | 耗时: ${convertTime(diff)} |`);\n                    logger.add(`正在获取职位详情`);\n                    const jobInfo = await getJobInfo(href);\n                    if (jobInfo.skip) {\n                        if (jobInfo.recruiterCompany) {\n                            logger.add(`招聘者所属机构：[${jobInfo.recruiterCompany}]`);\n                        }\n                        logger.add(`职位跳过: ${jobInfo.skipReason}`);\n                        await logAction({\n                            action: 'job_skip',\n                            scene: 'search',\n                            company: jobInfo.company || null,\n                            companyType: jobInfo.companyType || null,\n                            recruiterCompany: jobInfo.recruiterCompany || null,\n                            title: jobInfo.title || null,\n                            salary: jobInfo.salary || null,\n                            detail: jobInfo.detail || null,\n                            reason: jobInfo.skipReason,\n                        });\n                        return loop();\n                    }\n                    processedJobHrefs.add(getJobHistoryKey(href));\n                    if (isUsableCompanyName(jobInfo.company)) {\n                        logger.add(jobInfo.companyType === 'recruiter_agency'\n                            ? `已识别招聘机构：[${jobInfo.company}]（${jobInfo.agencyRole || '猎头'}）`\n                            : `已识别公司：[${jobInfo.company}]`);\n                    } else {\n                        logger.add(`岗位 [${jobInfo.title}] 未识别到公司名称`);\n                    }\n                    const companyBlacklistEnabled = Array.isArray(OPTIONS.companyBlockKeywords)\n                        && OPTIONS.companyBlockKeywords.length > 0;\n                    if (companyBlacklistEnabled && !isUsableCompanyName(jobInfo.company)) {\n                        logger.add(`岗位 [${jobInfo.title}] 未能识别公司名称，为确保公司黑名单有效，本次不评分、不打招呼`);\n                        await logAction({\n                            action: 'job_company_unknown',\n                            scene: 'search',\n                            company: null,\n                            companyType: jobInfo.companyType,\n                            recruiterCompany: jobInfo.recruiterCompany,\n                            title: jobInfo.title,\n                            salary: jobInfo.salary,\n                        });\n                        return loop();\n                    }\n                    const blockedCompanyKeyword = getBlockedCompanyKeyword(jobInfo.company);\n                    if (blockedCompanyKeyword) {\n                        rememberCheckedJob(href);\n                        logger.add(`公司 [${jobInfo.company}] 已在屏蔽名单中，跳过岗位 [${jobInfo.title}]`);\n                        await logAction({\n                            action: 'job_company_blocked',\n                            scene: 'search',\n                            company: jobInfo.company,\n                            companyType: jobInfo.companyType,\n                            recruiterCompany: jobInfo.recruiterCompany,\n                            title: jobInfo.title,\n                            salary: jobInfo.salary,\n                            matchedKeyword: blockedCompanyKeyword,\n                        });\n                        return loop();\n                    }\n                    // 如果聊过，下一个\n                    if (jobInfo.talked) {\n                        rememberCheckedJob(href);\n                        logger.add(`职位 [${jobInfo.title}] 已经聊过，下一个`);\n                        await logAction({\n                            action: 'job_already_talked',\n                            scene: 'search',\n                            company: jobInfo.company,\n                            companyType: jobInfo.companyType,\n                            recruiterCompany: jobInfo.recruiterCompany,\n                            title: jobInfo.title,\n                            salary: jobInfo.salary,\n                        });\n                        return loop();\n                    }\n                    // 否则发送消息计算匹配度\n                    logger.add(`开始计算职位 [${jobInfo.title}] 的匹配度`);\n                    const decision = await api.getJobScore(\n                        jobInfo.title,\n                        jobInfo.salary,\n                        jobInfo.detail,\n                        jobInfo.company,\n                        jobInfo.companyType,\n                        jobInfo.recruiterCompany,\n                    );\n                    logger.add(`匹配度: ${decision.score} | 简历索引: ${decision.resumeIndex}`);\n                    await logAction({\n                        action: 'job_decision_consumed',\n                        scene: 'search',\n                        decisionId: decision.decisionId,\n                        company: jobInfo.company,\n                        companyType: jobInfo.companyType,\n                        recruiterCompany: jobInfo.recruiterCompany,\n                        title: jobInfo.title,\n                        salary: jobInfo.salary,\n                        score: decision.score,\n                        resumeIndex: decision.resumeIndex,\n                    });\n                    // 筛选不发送模式只记录推荐结果，不自动触发平台沟通。\n                    if (decision.score >= OPTIONS.thread && decision.autoSend === false) {\n                        rememberCheckedJob(href);\n                        logger.add(`职位 [${jobInfo.title}] 达到推荐线，已记录结果，不自动发送`);\n                        await logAction({\n                            action: 'job_screened_only',\n                            scene: 'search',\n                            decisionId: decision.decisionId,\n                            company: jobInfo.company,\n                            companyType: jobInfo.companyType,\n                            recruiterCompany: jobInfo.recruiterCompany,\n                            title: jobInfo.title,\n                            salary: jobInfo.salary,\n                            score: decision.score,\n                            threshold: OPTIONS.thread,\n                            decisionMode: decision.decisionMode,\n                            agentUsed: decision.agentUsed,\n                            agentDecision: decision.agentDecision,\n                            reason: decision.reason,\n                        });\n                        return loop();\n                    }\n                    // 如果分数达到阈值，打个招呼\n                    if (decision.score >= OPTIONS.thread) {\n                        logger.add(`正在给职位 [${jobInfo.title}] 发送打招呼消息`);\n                        await logAction({\n                            action: 'greet_queued',\n                            scene: 'search',\n                            decisionId: decision.decisionId,\n                            company: jobInfo.company,\n                            companyType: jobInfo.companyType,\n                            recruiterCompany: jobInfo.recruiterCompany,\n                            title: jobInfo.title,\n                            salary: jobInfo.salary,\n                            resumeIndex: decision.resumeIndex,\n                            score: decision.score,\n                        });\n                        const sendThroughBossApi = async () => {\n                            // 获得跨标签页锁后重新读取历史，避免两个搜索页同时发送。\n                            jobHistory = null;\n                            if (wasRecentlyChecked(href)) {\n                                await logAction({\n                                    action: 'greet_duplicate_blocked',\n                                    scene: 'search',\n                                    decisionId: decision.decisionId,\n                                    company: jobInfo.company,\n                                    companyType: jobInfo.companyType,\n                                    recruiterCompany: jobInfo.recruiterCompany,\n                                    title: jobInfo.title,\n                                    score: decision.score,\n                                });\n                                return 'duplicate';\n                            }\n                            try {\n                                await addToChatList(jobInfo.addUrl);\n                                rememberCheckedJob(href);\n                                logger.add(`职位 [${jobInfo.title}] Boss沟通接口成功，平台招呼语已触发`);\n                                await logAction({\n                                    action: 'greet_api_succeeded',\n                                    scene: 'search',\n                                    decisionId: decision.decisionId,\n                                    company: jobInfo.company,\n                                    companyType: jobInfo.companyType,\n                                    recruiterCompany: jobInfo.recruiterCompany,\n                                    title: jobInfo.title,\n                                    salary: jobInfo.salary,\n                                    score: decision.score,\n                                    resumeIndex: decision.resumeIndex,\n                                });\n                                if (OPTIONS.openChatViewAfterGreet) {\n                                    const chatViewWindow = window.open(jobInfo.chatUrl, this.targets.chatView);\n                                    if (chatViewWindow) {\n                                        logger.add(`已在只读窗口打开职位 [${jobInfo.title}] 的聊天页`);\n                                        await logAction({\n                                            action: 'chat_view_opened',\n                                            scene: 'search',\n                                            company: jobInfo.company,\n                                            companyType: jobInfo.companyType,\n                                            recruiterCompany: jobInfo.recruiterCompany,\n                                            title: jobInfo.title,\n                                            chatUrl: jobInfo.chatUrl,\n                                        });\n                                    } else {\n                                        logger.add('聊天查看窗口被Chrome拦截；招呼接口已成功，不影响发送结果');\n                                        await logAction({\n                                            action: 'chat_view_blocked',\n                                            scene: 'search',\n                                            company: jobInfo.company,\n                                            companyType: jobInfo.companyType,\n                                            recruiterCompany: jobInfo.recruiterCompany,\n                                            title: jobInfo.title,\n                                            chatUrl: jobInfo.chatUrl,\n                                        });\n                                    }\n                                }\n                                return 'success';\n                            } catch (err) {\n                                logger.add(`职位 [${jobInfo.title}] Boss沟通接口失败，未写入岗位历史`);\n                                await logAction({\n                                    action: 'greet_api_failed',\n                                    scene: 'search',\n                                    decisionId: decision.decisionId,\n                                    company: jobInfo.company,\n                                    companyType: jobInfo.companyType,\n                                    recruiterCompany: jobInfo.recruiterCompany,\n                                    title: jobInfo.title,\n                                    salary: jobInfo.salary,\n                                    score: decision.score,\n                                    resumeIndex: decision.resumeIndex,\n                                    addUrl: jobInfo.addUrl,\n                                    reason: String(err),\n                                });\n                                return 'failed';\n                            }\n                        };\n\n                        const lockName = `goodJobs:greet:${getJobHistoryKey(href)}`;\n                        let greetResult;\n                        if (navigator.locks && typeof navigator.locks.request === 'function') {\n                            greetResult = await navigator.locks.request(\n                                lockName,\n                                { ifAvailable: true },\n                                lock => lock ? sendThroughBossApi() : 'locked'\n                            );\n                        } else {\n                            greetResult = await sendThroughBossApi();\n                        }\n                        if (greetResult === 'locked') {\n                            logger.add(`职位 [${jobInfo.title}] 正由另一个Boss页面处理，已跳过重复发送`);\n                            await logAction({\n                                action: 'greet_duplicate_blocked',\n                                scene: 'search',\n                                decisionId: decision.decisionId,\n                                company: jobInfo.company,\n                                companyType: jobInfo.companyType,\n                                recruiterCompany: jobInfo.recruiterCompany,\n                                title: jobInfo.title,\n                                score: decision.score,\n                            });\n                        }\n                        return loop();\n                    }\n                    // 否则下一轮\n                    else {\n                        rememberCheckedJob(href);\n                        await logAction({\n                            action: 'job_below_threshold',\n                            scene: 'search',\n                            decisionId: decision.decisionId,\n                            company: jobInfo.company,\n                            companyType: jobInfo.companyType,\n                            recruiterCompany: jobInfo.recruiterCompany,\n                            title: jobInfo.title,\n                            salary: jobInfo.salary,\n                            score: decision.score,\n                            threshold: OPTIONS.thread,\n                            resumeIndex: decision.resumeIndex,\n                        });\n                        loop();\n                    }\n                } catch (e) {\n                    console.log(e);\n                    logger.add(`循环时出错: ${e}`);\n                    loop();\n                }\n            };\n\n            const preloadJobs = async () => {\n                logger.add('开始慢速预加载岗位列表');\n                const preloadedHrefs = new Set();\n                let stableRounds = 0;\n\n                const collectLoadedHrefs = (jobUl) => {\n                    if (!jobUl) return;\n                    jobUl.querySelectorAll(SELECTORS.ZHIPIN.SEARCH.JOBHREFS).forEach((a) => {\n                        rememberCompanyFromCard(a);\n                        if (a.href && !wasProcessedInCurrentRun(a.href) && !wasRecentlyChecked(a.href)) {\n                            preloadedHrefs.add(a.href);\n                        }\n                    });\n                };\n\n                for (let round = 1; round <= OPTIONS.preloadMaxRounds; round++) {\n                    if (this.pause) {\n                        logger.add('预加载已暂停');\n                        break;\n                    }\n                    const jobUl = await tools.endlessFind(SELECTORS.ZHIPIN.SEARCH.JOBLIST).catch(() => null);\n                    const currentCount = jobUl ? jobUl.querySelectorAll(SELECTORS.ZHIPIN.SEARCH.JOBHREFS).length : 0;\n                    const beforeUniqueCount = preloadedHrefs.size;\n                    collectLoadedHrefs(jobUl);\n                    if (preloadedHrefs.size >= keywordBudget.remaining(currentKeyword)) {\n                        logger.add(`当前搜索词已预加载足够岗位，停止继续滚动`);\n                        break;\n                    }\n                    window.scrollBy({ top: OPTIONS.preloadScrollPixels, left: 0, behavior: 'smooth' });\n                    await tools.asyncSleep(OPTIONS.preloadScrollWaitMs);\n                    await activatePreloadCard(round);\n                    const afterJobUl = document.querySelector(SELECTORS.ZHIPIN.SEARCH.JOBLIST);\n                    const afterCount = afterJobUl ? afterJobUl.querySelectorAll(SELECTORS.ZHIPIN.SEARCH.JOBHREFS).length : currentCount;\n                    collectLoadedHrefs(afterJobUl);\n                    const addedCount = preloadedHrefs.size - beforeUniqueCount;\n                    logger.add(`预加载第 ${round} 轮：页面岗位 ${currentCount} -> ${afterCount}，累计唯一岗位 ${preloadedHrefs.size}`);\n                    if (addedCount > 0) {\n                        stableRounds = 0;\n                    } else {\n                        stableRounds += 1;\n                    }\n                    if (stableRounds >= OPTIONS.preloadStableRoundsLimit) {\n                        logger.add(`预加载结束：连续 ${stableRounds} 轮没有发现新的唯一岗位`);\n                        break;\n                    }\n                }\n                const newHrefs = Array.from(preloadedHrefs)\n                    .filter(href => !wasProcessedInCurrentRun(href) && !wasRecentlyChecked(href));\n                const roundLimit = OPTIONS.maxJobsPerRound > 0\n                    ? OPTIONS.maxJobsPerRound\n                    : newHrefs.length;\n                const queuedHrefs = newHrefs.slice(0, Math.min(roundLimit, keywordBudget.remaining(currentKeyword)));\n                jobHrefs.push(...queuedHrefs);\n                roundQueuedCount += queuedHrefs.length;\n                logger.add(`预加载完成，发现 ${newHrefs.length} 个唯一岗位，本轮选取 ${queuedHrefs.length} 个进行评分`);\n            };\n\n            const pickNextKeyword = () => {\n                if (!this.tags || !this.tags.length) {\n                    throw new Error('未获取到岗位关键词列表');\n                }\n                currentTagIdx = keywordBudget.next(this.tags, currentTagIdx);\n                if (currentTagIdx < 0) return null;\n                currentKeyword = this.tags[currentTagIdx];\n                return currentKeyword;\n            };\n\n            const startRound = async () => {\n                const keyword = pickNextKeyword();\n                if (!keyword) {\n                    this.pause = true;\n                    started = false;\n                    logger.finish();\n                    logger.add(`全部搜索词已完成：本次共查看 ${count} 个岗位`);\n                    return;\n                }\n                resetRoundState();\n                currentRound += 1;\n                logger.divider();\n                logger.add(`开始第 ${currentRound} 轮`);\n                logger.add(`本轮搜索关键词：${keyword}`);\n                window.scrollTo({ top: 0, left: 0, behavior: 'smooth' });\n                await tools.asyncSleep(600);\n                await search(keyword);\n                logger.add(`第 ${currentRound} 轮已完成搜索（关键词：${keyword}），请在 ${(OPTIONS.manualFilterWaitMs / 1000).toFixed(0)} 秒内手动选择地区、薪资等筛选条件`);\n                await tools.asyncSleep(OPTIONS.manualFilterWaitMs);\n                await preloadJobs();\n                logger.add(`第 ${currentRound} 轮开始按当前筛选条件扫描岗位（关键词：${keyword}）`);\n                loop();\n            };\n\n            // 主函数\n            const main = async () => {\n                started = true;\n                count = 0;\n                currentRound = 0;\n                currentTagIdx = -1;\n                processedJobHrefs.clear();\n                emptyRoundsByKeyword.clear();\n                resetRoundState();\n                logger.add('--程序启动--');\n                // 开始广播\n                startBroadcast();\n                // 获取统一配置\n                const clientConfig = await api.getClientConfig().catch((e) => {\n                    logger.add('获取统一配置失败，将回退旧接口');\n                    return null;\n                });\n                if (clientConfig && clientConfig.frontend) {\n                    Object.assign(OPTIONS, clientConfig.frontend);\n                    logger.add('获取前端配置成功');\n                }\n                keywordBudget = createKeywordBudget(OPTIONS.maxJobsPerKeyword);\n                const historyWasReset = applyJobHistoryResetToken();\n                startJobHistoryControlSync();\n                const historyCount = Object.keys(loadJobHistory()).length;\n                if (historyWasReset) {\n                    logger.add('已按配置自动清空一次岗位历史');\n                }\n                if ((Number(OPTIONS.jobHistoryExpireDays) || 0) > 0) {\n                    logger.add(`已启用 ${OPTIONS.jobHistoryExpireDays} 天岗位去重，当前记录 ${historyCount} 个岗位`);\n                }\n                if (Array.isArray(OPTIONS.companyBlockKeywords) && OPTIONS.companyBlockKeywords.length) {\n                    logger.add(`已启用公司屏蔽名单，共 ${OPTIONS.companyBlockKeywords.length} 个名称或简称`);\n                }\n                if (clientConfig && Array.isArray(clientConfig.tags) && clientConfig.tags.length) {\n                    this.tags = clientConfig.tags;\n                    logger.add('获取标签成功: ' + this.tags.join('、'));\n                } else {\n                    this.tags = await api.getTags();\n                    logger.add('获取标签成功(旧接口): ' + this.tags.join('、'));\n                }\n                if (typeof tagIdx === 'number' && this.tags.length) {\n                    currentTagIdx = ((tagIdx % this.tags.length) + this.tags.length) % this.tags.length - 1;\n                }\n                if (clientConfig && typeof clientConfig.introduce === 'string' && clientConfig.introduce) {\n                    this.introduce = clientConfig.introduce;\n                    logger.add('获取自我介绍成功');\n                } else {\n                    this.introduce = await api.getIntroduce();\n                    logger.add('获取自我介绍成功(旧接口)');\n                }\n                await startRound();\n            };\n\n            // 初始化\n            const init = () => {\n                // 如果时间戳小于阈值，直接运行\n                if (start - tools.getTimestamp(this.targets.search) < OPTIONS.timestampTimeout) {\n                    logger.runBtn.click();\n                }\n            };\n\n            init();\n        }\n\n        // 详情页\n        __detail() {\n            // 注册广播\n            const startBroadcast = () => {\n                this.__broadcast(this.targets.detail);\n            };\n            startBroadcast();\n\n            const getCompanyFromStructuredData = () => {\n                const scripts = document.querySelectorAll('script[type=\"application/ld+json\"]');\n                for (const script of scripts) {\n                    try {\n                        const parsed = JSON.parse(script.textContent);\n                        const items = Array.isArray(parsed)\n                            ? parsed\n                            : (Array.isArray(parsed['@graph']) ? parsed['@graph'] : [parsed]);\n                        for (const item of items) {\n                            const name = cleanCompanyName(item?.hiringOrganization?.name);\n                            if (isUsableCompanyName(name)) return name;\n                        }\n                    } catch (e) {\n                        // 页面可能包含非标准 JSON-LD，继续使用 DOM 兜底。\n                    }\n                }\n                return '';\n            };\n\n            const getCompanyName = () => {\n                const companyEls = document.querySelectorAll(SELECTORS.ZHIPIN.DETAIL.COMPANY);\n                for (const companyEl of companyEls) {\n                    const directName = cleanCompanyName(companyEl?.innerText || companyEl?.textContent);\n                    if (isUsableCompanyName(directName)) return directName;\n                }\n\n                const structuredName = getCompanyFromStructuredData();\n                if (isUsableCompanyName(structuredName)) return structuredName;\n\n                return '';\n            };\n\n            // 获取职位信息。Boss 详情页是异步渲染的，脚本注入时可能只有空壳 DOM；\n            // 直接 querySelector 会抛异常，导致详情页永远不会回传，搜索页只能等到超时。\n            const getJobInfo = async () => {\n                const nameBox = await tools.endlessFind(SELECTORS.ZHIPIN.DETAIL.NAMEBOX).catch(() => null);\n                const titleEl = nameBox?.querySelector(SELECTORS.ZHIPIN.DETAIL.JOBNAME);\n                const salaryEl = nameBox?.querySelector(SELECTORS.ZHIPIN.DETAIL.SALARY);\n                // 不要再串行等待第二个 10 秒：搜索页回执超时也是 20 秒，\n                // 两个等待叠加会让详情页刚准备好就错过回传窗口。职位主体出现后，\n                // 详情文本可以先取当前内容，后续评分仍有卡片摘要兜底。\n                const detailEl = document.querySelector(SELECTORS.ZHIPIN.DETAIL.DETAIL);\n                const chatBtn = document.querySelector(SELECTORS.ZHIPIN.DETAIL.STARTCHAT);\n                const title = titleEl?.innerText?.trim() || '';\n                const salary = salaryEl?.innerText?.trim() || '';\n                const detail = detailEl?.innerText?.trim() || '';\n                const recruiter = document.querySelector('.job-boss-info');\n                const recruiterCompany = extractRecruiterCompany(recruiter);\n                const recruiterText = recruiter?.innerText || '';\n                const agencyRole = recruiterText.match(/猎头顾问|猎头经理|猎头招聘|猎头服务|代理招聘|代招/);\n                const hiringCompany = getCompanyName();\n                const company = hiringCompany || recruiterCompany;\n                const companyType = hiringCompany\n                    ? 'hiring_company'\n                    : (recruiterCompany ? (agencyRole ? 'recruiter_agency' : 'recruiter_company') : 'unknown');\n                const actionText = chatBtn ? chatBtn.innerText.trim() : '';\n                const chatUrl = chatBtn && chatBtn.getAttribute(SELECTORS.ZHIPIN.DETAIL.CHATURL);\n                const addUrl = chatBtn && chatBtn.dataset.url;\n                let skip = false;\n                let skipReason = '';\n\n                if (!title) {\n                    skip = true;\n                    skipReason = '详情页职位名称未加载';\n                } else if (!chatBtn) {\n                    skip = true;\n                    skipReason = '未找到立即沟通按钮';\n                } else if (actionText.indexOf('立即沟通') === -1) {\n                    skip = true;\n                    skipReason = `按钮为 [${actionText || '未知'}]，疑似网申岗位`;\n                } else if (!chatUrl || !addUrl) {\n                    skip = true;\n                    skipReason = '缺少聊天链接，疑似异常岗位';\n                }\n\n                return {\n                    title,\n                    company,\n                    companyType,\n                    recruiterCompany,\n                    agencyRole: agencyRole?.[0] || '',\n                    salary,\n                    detail,\n                    actionText,\n                    chatUrl,\n                    addUrl,\n                    skip,\n                    skipReason,\n                    talked: chatBtn && chatBtn.dataset.isfriend === 'true',\n                };\n            };\n\n            // 来自搜索页\n            const fromSearchPage = async () => {\n                // 把职位信息发送给搜索页\n                const jobInfo = await getJobInfo();\n                this.broadcast.send(this.targets.search, this.bcTypes.GET_JOB_INFO, jobInfo);\n            };\n\n            // 来自聊天页\n            const fromChatPage = async () => {\n                // 把职位信息发送给聊天页\n                const jobInfo = await getJobInfo();\n                this.broadcast.send(\n                    this.targets.chat,\n                    this.bcTypes.GET_JOB_INFO,\n                    jobInfo\n                ).then(() => {\n                    window.close();\n                });\n            };\n\n            // 主函数\n            const main = async () => {\n                // 判断来源\n                const now = new Date().getTime();\n                // Boss 详情页偶尔需要数秒才能完成加载。来源识别不能只使用\n                // 搜索页自动启动所需的 3 秒窗口，否则慢页面不会回传岗位详情。\n                const detailSourceTimeout = Math.max(OPTIONS.timestampTimeout, OPTIONS.detailTimeout, 20000);\n                const isFromSearch = now - tools.getTimestamp(this.targets.detail) < detailSourceTimeout && window.name === this.targets.detail;\n                const isFromChat = now - tools.getTimestamp(this.targets.chat) < detailSourceTimeout;\n\n                if (isFromSearch) {\n                    await fromSearchPage();\n                } else if (isFromChat) {\n                    await fromChatPage();\n                }\n            };\n            main();\n        }\n\n        // 聊天页\n        async __chat() {\n            // 注册广播\n            const startBroadcast = (target = this.targets.chat) => {\n                this.__broadcast(target);\n            };\n\n            // 发送消息\n            const sendMsg = (text) => {\n                return new Promise(async (resolve, reject) => {\n                    try {\n                        const ipt = await tools.endlessFind(SELECTORS.ZHIPIN.CHAT.CHATINPUT);\n                        ipt.innerText = text;\n                        await tools.asyncSleep(600);\n                        const btn = await tools.endlessFind(SELECTORS.ZHIPIN.CHAT.MSGSEND);\n                        btn.click();\n                        resolve();\n                    } catch (e) {\n                        reject();\n                    }\n                })\n            };\n\n            // 打招呼\n            const sayHi = async () => {\n                startBroadcast(this.targets.chatGreet);\n\n                // 心跳 \n                let count = 0;\n                const loop = () => {\n                    this.broadcast.sendAndReceive(\n                        this.targets.search,\n                        this.bcTypes.HEART_BEAT,\n                        { count: ++count }\n                    ).then((res) => {\n                        if (res.success) {\n                            setTimeout(loop, 1000);\n                        } else {\n                            throw new Error('心跳失联');\n                        }\n                    });\n                };\n                loop();\n\n                try {\n                    const greetDecision = await this.broadcast.sendAndReceive(this.targets.search, this.bcTypes.SAY_HI);\n                    const introduce = greetDecision.introduce;\n                    await sendMsg(introduce);\n                    await logAction({\n                        action: 'greet_message_sent',\n                        scene: 'chat_greet',\n                        resumeIndex: greetDecision.resumeIndex ?? OPTIONS.resumeIndex,\n                    });\n                    this.broadcast.send(this.targets.search, this.bcTypes.SAY_HI, { success: true }).then(() => {\n                        this.broadcast.destroy();\n                    });\n                } catch (e) {\n                    await logAction({\n                        action: 'greet_message_failed',\n                        scene: 'chat_greet',\n                        reason: String(e),\n                    });\n                    this.broadcast.send(this.targets.search, this.bcTypes.SAY_HI, { success: false }).then(() => {\n                        this.broadcast.destroy();\n                    });\n                }\n            };\n\n            // 获取聊天记录信息\n            const getChatInfo = async () => {\n                const ctn = await tools.endlessFind(SELECTORS.ZHIPIN.CHAT.HISTORYCTN);\n\n                const getMsgs = async () => {\n                    const lis = Array.from(ctn.querySelectorAll(SELECTORS.ZHIPIN.CHAT.USEFULMSG));\n                    // 提取历史记录\n                    const msgs = [];\n                    lis.forEach(li => {\n                        const role = li.classList.contains('item-friend') ? 'user' : 'assistant';\n                        const msgBox = li.querySelector(SELECTORS.ZHIPIN.CHAT.MSGCONTENT);\n                        if (!msgBox) return;\n                        msgs.push({\n                            role,\n                            content: msgBox.innerText,\n                        });\n                    });\n                    // 提取简历，作品集状态\n                    let needResume = 0;\n                    let needWorks = 0;\n                    let resumeSended = false;\n                    let worksSended = false;\n                    let confirmAddr = false;\n                    // 判断聊天字眼中是否有相关信息\n                    msgs.reverse();\n                    let recent = '';\n                    for (const msg of msgs) {\n                        if (msg.role !== 'user') {\n                            break;\n                        }\n                        recent += msg.content;\n                    }\n                    msgs.reverse();\n                    if (recent.indexOf('简历') !== -1) {\n                        needResume = 1;\n                    }\n                    if (recent.indexOf('作品') !== -1) {\n                        needWorks = 1;\n                    }\n                    // 判断是否有过明确弹窗\n                    const rlis = lis.reverse();\n                    for (const li of rlis) {\n                        if (li.classList.contains('item-myself')) {\n                            break;\n                        }\n                        const bossGreen = li.querySelector('.boss-green');\n                        const dialog = li.querySelector('.item-dialog');\n                        if (bossGreen) {\n                            const t = bossGreen.innerText;\n                            if (t.indexOf('我想要一份您的附件简历，您是否同意\\n拒绝\\n同意') !== -1) {\n                                needResume = 2;\n                            }\n                        } else if (dialog) {\n                            const t = dialog.querySelector('.msg-dialog-title').innerText;\n                            if (t.indexOf('您是否接受此工作地点?') !== -1) {\n                                confirmAddr = true;\n                            }\n                        }\n                    }\n                    // 判断是否发过简历\n                    const bossGreen = ctn.querySelectorAll('.boss-green');\n                    if (bossGreen.length) {\n                        bossGreen.forEach(el => {\n                            const t = el.innerText;\n                            if (t.indexOf('点击预览附件简历') !== -1) {\n                                resumeSended = true;\n                            }\n                        });\n                    }\n                    return {\n                        msgs,\n                        needResume,\n                        needWorks,\n                        resumeSended,\n                        worksSended,\n                        confirmAddr,\n                        talked: !msgs.every(d => d.role === 'user'),\n                        jobEl: (await tools.endlessFind(SELECTORS.ZHIPIN.CHAT.JOBEL)).querySelector(SELECTORS.ZHIPIN.CHAT.JOBCITY)\n                    };\n                };\n\n                const scroll2Top = async () => {\n                    if (ctn.scrollTop === 0) return;\n                    ctn.scrollTop = 0;\n                    await tools.asyncSleep(300);\n                    await scroll2Top();\n                };\n\n                // 滚动到顶部\n                await tools.asyncSleep(300);\n                await scroll2Top();\n                // 获取聊天记录\n                return await getMsgs();\n            };\n\n            // 发送作品集\n            const sendWorks = async () => {\n                logger.add('sendWks');\n            };\n\n            let logger = null;\n            // 给搜索页同步状态\n            const status = (text) => {\n                logger && logger.add(text);\n                this.broadcast && this.broadcast.send(\n                    this.targets.search,\n                    this.bcTypes.STATUS,\n                    text\n                );\n            };\n            // 分割线\n            const divider = () => {\n                logger && logger.divider();\n                this.broadcast && this.broadcast.send(this.targets.search, this.bcTypes.DIVIDER);\n            };\n\n            // 聊天\n            const chat = async () => {\n                // api\n                const api = new Api();\n                const logAction = async (payload) => {\n                    try {\n                        await api.logAction(payload);\n                    } catch (e) {\n                        console.log('logAction failed', e);\n                    }\n                };\n                // 开始广播\n                startBroadcast(this.targets.chat);\n                // 获取默认自我介绍（兜底）\n                const defaultIntroduce = (await this.broadcast.sendAndReceive(\n                    this.targets.search,\n                    this.bcTypes.INTRODUCE,\n                )).introduce;\n                // 心跳\n                let count = 0;\n                const loop = async () => {\n                    await this.broadcast.sendAndReceive(\n                        this.targets.search,\n                        this.bcTypes.HEART_BEAT,\n                        { count: ++count }\n                    ).then((res) => {\n                        if (res.success) {\n                            setTimeout(loop, 1000);\n                        } else {\n                            throw new Error('心跳失联');\n                        }\n                    });\n                };\n                loop();\n\n                // 一轮\n                let round = 0;\n                let lastTop = 0;\n                const once = async () => {\n                    // 获取联系人列表\n                    let empty = false;\n                    const ctn = await tools.endlessFind(SELECTORS.ZHIPIN.CHAT.CONTACTLIST).catch(e => {\n                        if (document.querySelector(SELECTORS.ZHIPIN.CHAT.CONTACTLISTEMPTY)) {\n                            status('当前暂无消息');\n                            empty = true;\n                        }\n                    });\n                    if (empty) return;\n                    const lis = ctn.querySelectorAll(SELECTORS.ZHIPIN.CHAT.CONTACTLISTITEM);\n                    // 遍历新消息\n                    for (const ls of lis) {\n                        try {\n                            // 无新消息\n                            if (!ls.querySelector(SELECTORS.ZHIPIN.CHAT.NEWMSGNOTICE)) continue;\n                            // 获取联系人信息\n                            const name = ls.querySelector(SELECTORS.ZHIPIN.CHAT.USERNAME);\n                            const company = name.nextElementSibling.innerText;\n                            divider();\n                            status(`[${company} - ${name.innerText}] 发来一条新消息`);\n                            // 进入聊天界面\n                            name.click();\n                            // 获取聊天记录信息\n                            const chatInfo = await getChatInfo();\n                            // 如果最新的是我的回复\n                            const lastMsg = chatInfo.msgs.slice(-1)[0];\n                            if (lastMsg && lastMsg.role === 'assistant') continue;\n                            // 如果以前没聊过\n                            if (!chatInfo.talked) {\n                                const pendingJobInfo = this.broadcast.receive(\n                                    this.targets.detail,\n                                    this.bcTypes.GET_JOB_INFO,\n                                    OPTIONS.detailTimeout\n                                );\n                                localStorage.setItem(this.targets.chat, new Date().getTime());\n                                chatInfo.jobEl.click();\n                                status(`正在获取职位详情`);\n                                const jobInfo = await pendingJobInfo;\n                                // 获取职位匹配度\n                                status(`开始计算职位 [${jobInfo.title}] 的匹配度`);\n                                const decision = await api.getJobScore(\n                                    jobInfo.title, jobInfo.salary, jobInfo.detail, jobInfo.company,\n                                    jobInfo.companyType, jobInfo.recruiterCompany,\n                                );\n                                status(`匹配度: ${decision.score} | 简历索引: ${decision.resumeIndex}`);\n                                await logAction({\n                                    action: 'job_decision_consumed',\n                                    scene: 'chat',\n                                    title: jobInfo.title,\n                                    salary: jobInfo.salary,\n                                    score: decision.score,\n                                    resumeIndex: decision.resumeIndex,\n                                });\n                                // 如果分数达到阈值并且未聊过天，打个招呼\n                                if (decision.score >= OPTIONS.thread && !chatInfo.msgs.length) {\n                                    status(`正在给职位 [${jobInfo.title}] 发送打招呼消息`);\n                                    try {\n                                        await sendMsg(decision.introduce || defaultIntroduce);\n                                        await logAction({\n                                            action: 'chat_greet_sent',\n                                            scene: 'chat',\n                                            title: jobInfo.title,\n                                            resumeIndex: decision.resumeIndex,\n                                        });\n                                        status(`打招呼成功`);\n                                    } catch (e) {\n                                        await logAction({\n                                            action: 'chat_greet_failed',\n                                            scene: 'chat',\n                                            title: jobInfo.title,\n                                            resumeIndex: decision.resumeIndex,\n                                            reason: String(e),\n                                        });\n                                        status(`打招呼失败: ${e}`);\n                                    }\n                                    continue;\n                                }\n                                // 未达到阈值，直接下一个\n                                else if (decision.score < OPTIONS.thread) {\n                                    await logAction({\n                                        action: 'chat_rejected_below_threshold',\n                                        scene: 'chat',\n                                        title: jobInfo.title,\n                                        score: decision.score,\n                                        threshold: OPTIONS.thread,\n                                        resumeIndex: decision.resumeIndex,\n                                    });\n                                    await sendMsg('不好意思，不太合适哈，祝早日找到合适的人选。')\n                                    continue;\n                                }\n                            }\n                            let isChat = true;\n                            // 产品范围到首次打招呼为止；招聘者回复后不自动聊天或发送简历。\n                            if (!chatInfo.resumeSended) status('检测到招聘者新消息，已留给用户手动处理');\n                            // 是否需要作品集（当前关闭自动发送，仅保留原入口）\n                            if (chatInfo.needWorks && !chatInfo.worksSended) {\n                                isChat = false;\n                                status('检测到作品集相关消息，当前未开启自动发送作品集');\n                            }\n                            // 聊天\n                            if (isChat) {\n                                status('已发过简历，跳过自动聊天');\n                            }\n                        } catch (e) {\n                            status('回复某条消息出错');\n                        }\n                    }\n                    // 向下滚动\n                    ctn.scrollTop = 1014 * ++round;\n                    await tools.asyncSleep(300);\n                    if (ctn.scrollTop !== lastTop) {\n                        lastTop = ctn.scrollTop;\n                        await once();\n                    }\n                };\n                // 完成一轮\n                await once();\n            };\n\n            // 主函数\n            const main = async () => {\n                // 判断来源\n                const now = new Date().getTime();\n                // 聊天页在网络繁忙时常常超过 3 秒才完成加载，来源识别窗口\n                // 必须覆盖完整的打招呼等待时间，否则页面打开后不会执行 sayHi。\n                const greetSourceTimeout = Math.max(OPTIONS.timestampTimeout, OPTIONS.greetTimeout, 30000);\n                const isGreet = now - tools.getTimestamp(this.targets.chatGreet) < greetSourceTimeout && window.name === this.targets.chatGreet;\n                const isChat = now - tools.getTimestamp(this.targets.chat) < OPTIONS.timestampTimeout && window.name === this.targets.chat;\n\n                if (isGreet) {\n                    sayHi();\n                }\n                else if (isChat) {\n                    // 日志\n                    logger = new Logger();\n                    logger.runBtn.remove();\n                    logger.clearBtn.remove();\n                    // 等待加载\n                    await tools.asyncSleep(3000);\n                    chat()\n                        .then(async () => {\n                            status('消息处理完毕');\n                            await this.broadcast.send(this.targets.search, this.bcTypes.RUN, true);\n                        })\n                        .catch(async () => {\n                            status('聊天程序运行出错');\n                            await this.broadcast.send(this.targets.search, this.bcTypes.RUN, false);\n                        }).finally(() => {\n                            this.broadcast.destroy();\n                        });\n                }\n            };\n            main();\n        }\n\n        // 运行\n        run(tagIdx = 0) {\n            const path = location.pathname;\n            // 在搜索页\n            if (path.startsWith(SEARCHPATH.zhipin)) {\n                this.__search(tagIdx);\n            }\n            // 在详情页\n            else if (path.startsWith(this.whiteList.deatil)) {\n                this.__detail();\n            }\n            // 在聊天页\n            else if (path.startsWith(this.whiteList.chat)) {\n                this.__chat();\n            }\n            // 否则跳转搜索页\n            else {\n                new Logger(() => {\n                    tools.openTabNSetTimestamp(SEARCHPATH.zhipin, this.targets.search, true);\n                });\n            }\n        }\n    }\n\n    const goodjobs = new Zhipin().run();\n})();\n");
-    else if (isMulti) run("// ==UserScript==\n// @name         goodJobs · 智联招聘/前程无忧\n// @namespace    https://github.com/keyuanrong/resume-agent\n// @version      2026-11-25.1\n// @description  与 Boss 相同的控制面板；支持筛选不发送和智联达到阈值后投递在线简历并建立沟通\n// @match        https://www.zhaopin.com/*\n// @match        https://sou.zhaopin.com/*\n// @match        https://jobs.zhaopin.com/*\n// @match        https://www.51job.com/*\n// @match        https://we.51job.com/*\n// @match        https://jobs.51job.com/*\n// @match        https://51job.com/*\n// @match        https://*.51job.com/*\n// @match        https://yingjiesheng.com/*\n// @match        https://*.yingjiesheng.com/*\n// @grant        GM_xmlhttpRequest\n// @grant        GM_getValue\n// @grant        GM_setValue\n// @grant        GM_deleteValue\n// @grant        GM_openInTab\n// @grant        unsafeWindow\n// @connect      127.0.0.1\n// @noframes\n// ==/UserScript==\n\n(function () {\n    'use strict';\n    function keywordRemaining(state, limit) {\n        const used = Number(state.keywordProcessed?.[state.keywordIndex] || 0);\n        return Math.max(0, Math.max(1, Number(limit) || 20) - used);\n    }\n    function recordKeywordView(state) {\n        const index = Number(state.keywordIndex || 0);\n        return {\n            ...state,\n            totalProcessed: Number(state.totalProcessed || 0) + 1,\n            keywordProcessed: {\n                ...(state.keywordProcessed || {}),\n                [index]: Number(state.keywordProcessed?.[index] || 0) + 1,\n            },\n        };\n    }\n    async function waitForPlatformGreeting(input, timeoutMs = 2500) {\n        const deadline = Date.now() + timeoutMs;\n        while (true) {\n            const value = String(input?.value ?? input?.textContent ?? '').replace(/\\s+/g, ' ').trim();\n            if (value || Date.now() >= deadline) return value;\n            await new Promise(resolve => setTimeout(resolve, Math.min(100, deadline - Date.now())));\n        }\n    }\n    const normalizeIdentity = value => String(value || '').normalize('NFKC').toLowerCase().replace(/[\\s（）()【】\\[\\]·•…⋯，,。.!！?？/\\\\_-]/g, '');\n    function match51Job(card, jobs) {\n        if (/^\\d+$/.test(card.externalId)) {\n            return jobs.find(item => item.externalId === card.externalId);\n        }\n        const title = normalizeIdentity(card.title);\n        const company = normalizeIdentity(card.company);\n        if (!title || !company) return;\n        const matches = jobs.filter(item => normalizeIdentity(item.title) === title\n            && [item.company, item.shortCompany].some(name => normalizeIdentity(name) === company));\n        if (matches.length === 1) return matches[0];\n    }\n    function hasFull51JobDetail(job) {\n        return ['search_api', 'detail_page'].includes(job.detailSource) && (job.detail || '').trim().length >= 40;\n    }\n    if (typeof module !== 'undefined' && module.exports) {\n        module.exports = {keywordRemaining, recordKeywordView, waitForPlatformGreeting, match51Job, hasFull51JobDetail};\n        return;\n    }\n    if (window.top !== window.self) return;\n\n    const SERVER = 'http://127.0.0.1:8000';\n    const SCRIPT_VERSION = '2026-11-25.1';\n    const DETAIL_REQUEST_KEY = 'resumeAgent:platformTest:detailRequest';\n    const DETAIL_RESPONSE_KEY = 'resumeAgent:platformTest:detailResponse';\n    const APPLICATION_REQUEST_KEY = 'resumeAgent:platformTest:applicationRequest';\n    const APPLICATION_RESPONSE_KEY = 'resumeAgent:platformTest:applicationResponse';\n    const CAMPUS_REQUEST_KEY = 'resumeAgent:platformTest:campusApplicationRequest';\n    const RUN_STATE_KEY = 'resumeAgent:platformTest:runState';\n    const LOG_KEY_PREFIX = 'resumeAgent:platformTest:logs:';\n    const DEFAULT_MAX_JOBS_PER_KEYWORD = 20;\n    const MANUAL_FILTER_WAIT_MS = 10000;\n    const MAX_LOG_LINES = 250;\n    const INSTANCE_ID = `${Date.now()}-${Math.random().toString(16).slice(2)}`;\n    const isCampusHost = /^(xy|campus|young)\\.51job\\.com$/i.test(location.hostname)\n        || /(^|\\.)yingjiesheng\\.com$/i.test(location.hostname);\n    const platform = location.hostname.includes('zhaopin.com') ? 'zhaopin' : isCampusHost ? 'job51_campus' : 'job51';\n    const LIVE_ATTEMPTS_KEY = `resumeAgent:liveAttempts:${platform}`;\n    const LIVE_ATTEMPTS_CONTROL_KEY = `resumeAgent:liveAttemptsControl:${platform}`;\n    const LIVE_ATTEMPT_TTL_MS = 7 * 24 * 60 * 60 * 1000;\n    const invalidCompanies = new Set(['', '公司', '公司信息', '企业', '企业信息', '查看公司', '所属公司']);\n\n    const definitions = {\n        zhaopin: {\n            name: '智联招聘',\n            cards: ['.job-card', '.joblist-box__item', '[class*=\"joblist-box__item\"]', '[class*=\"job-list-item\"]', '[class*=\"jobList\"] [class*=\"item\"]', '[class*=\"job-list\"] [class*=\"item\"]', '[role=\"listitem\"]'],\n            title: ['.job-card__name', '.job-card__title-main', '.job-card__title-row', '.iteminfo__line1__jobname__name', '[class*=\"jobname\"]', '[class*=\"job-name\"]', '[ka^=\"search-list_job_\"]', 'a[href*=\"jobdetail\"]'],\n            company: ['.job-card__company-name', '.job-card__company-name--link', '.iteminfo__line1__compname__name', '[class*=\"compname\"]', '[ka^=\"search-list_company_\"]', '.company-name', '[class*=\"companyName\"]', 'a[href*=\"company\"]'],\n            salary: ['.job-card__salary', '[class*=\"salary\"]', '.salary'],\n            link: ['a[href*=\"jobdetail\"]', 'a[ka^=\"search-list_job_\"]', 'a[href*=\"jobs.zhaopin.com\"]', 'a[href*=\"/job/\"]'],\n            searchInputs: ['input[placeholder*=\"职位\"]', 'input[placeholder*=\"关键词\"]', 'input[placeholder*=\"搜索\"]', '[class*=\"search\"] input'],\n            searchButtons: ['button[class*=\"search\"]', '[class*=\"search-btn\"]', '[class*=\"searchButton\"]'],\n            loginMarkers: ['[class*=\"user-info\"]', '[class*=\"avatar\"]', 'a[href*=\"resume\"]'],\n            loggedOutMarkers: ['a[href*=\"login\"]', 'button[class*=\"login\"]'],\n            detailTitle: ['.job-detail-summary__title-text', '.job-detail-summary__title', 'h1', '[class*=\"job-title\"]', '[class*=\"jobName\"]'],\n            detailCompany: ['.job-detail-summary__company-name', '.job-company-info__name', 'a[href*=\"company.zhaopin.com\"]', '[class*=\"company-name\"]', '[class*=\"companyName\"]'],\n            detailSalary: ['.job-detail-summary__salary', '[class*=\"salary\"]'],\n            detailBody: ['.job-detail-modules__detail .job-detail-card__body', '.job-detail-card__body', '[class*=\"jobDescription\"]', '.describtion'],\n        },\n        job51: {\n            name: '前程无忧',\n            cards: ['.joblist-item', '[class*=\"joblist-item\"]', '[class*=\"job-list-item\"]'],\n            title: ['.jname', '[class*=\"jobname\"]', '[class*=\"job-name\"]'],\n            company: ['.cname', 'a.comp', '[class*=\"company-name\"]', '[class*=\"companyName\"]'],\n            salary: ['.sal', '[class*=\"salary\"]'],\n            link: ['a[href*=\"jobs.51job.com/\"][href*=\".html\"]:not([href*=\"/all/co\"])', '.jname a[href*=\".html\"]'],\n            searchInputs: ['input[placeholder*=\"职位\"]', 'input[placeholder*=\"关键字\"]', 'input[placeholder*=\"搜索\"]', '#keywordInput'],\n            searchButtons: ['button[class*=\"search\"]', '[class*=\"search-btn\"]', '.search_button'],\n            loginMarkers: ['[class*=\"user-name\"]', '[class*=\"avatar\"]', 'a[href*=\"resume\"]'],\n            loggedOutMarkers: ['a[href*=\"login\"]', '[class*=\"login\"]'],\n            detailTitle: ['.tHeader .cn h1', '.cn h1', '.job-detail-header .jname', '[class*=\"job-name\"]', '[class*=\"jobName\"]'],\n            detailCompany: ['.cname', '.com_name', '.cn p.cname', 'a[href*=\".51job.com\"][class*=\"company\"]'],\n            detailSalary: ['.sal', '.cn strong', '[class*=\"salary\"]'],\n            detailBody: ['.job_msg', '.bmsg.job_msg', '[class*=\"job-detail\"]', '[class*=\"description\"]'],\n        },\n        job51_campus: {\n            name: '应届生/校招平台',\n            cards: ['.job-item', '.joblist-item', '[class*=\"job-item\"]', '[class*=\"job-card\"]', '[class*=\"joblist\"] li'],\n            title: ['.job-name', '.jname', '[class*=\"job-name\"]', '[class*=\"jobName\"]', 'h1', 'h2', 'h3'],\n            company: ['.company-name', '.cname', '[class*=\"company-name\"]', '[class*=\"companyName\"]'],\n            salary: ['.salary', '.sal', '[class*=\"salary\"]'],\n            link: ['a[href*=\"job\"]', 'a[href*=\"position\"]', 'a[href*=\"detail\"]'],\n            searchInputs: [], searchButtons: [], loginMarkers: ['[class*=\"avatar\"]', '[class*=\"user\"]'],\n            loggedOutMarkers: ['a[href*=\"login\"]', '[class*=\"login\"]'],\n            detailTitle: ['h1', '.job-name', '[class*=\"job-name\"]'],\n            detailCompany: ['.company-name', '.cname', '[class*=\"company-name\"]'],\n            detailSalary: ['.salary', '.sal', '[class*=\"salary\"]'],\n            detailBody: ['.job-detail', '.job-description', '[class*=\"description\"]', 'main'],\n        },\n    };\n    const definition = definitions[platform];\n    const LOG_KEY = `${LOG_KEY_PREFIX}${platform}`;\n    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));\n    const clean = value => String(value || '').replace(/\\s+/g, ' ').trim();\n    const visible = element => !!element && element.getClientRects().length > 0;\n    const gmGet = (key, fallback = null) => Promise.resolve(GM_getValue(key, fallback));\n    const gmSet = (key, value) => Promise.resolve(GM_setValue(key, value));\n    const gmDelete = key => Promise.resolve(GM_deleteValue(key));\n\n    const firstElement = (root, selectors, onlyVisible = false) => {\n        for (const selector of selectors) {\n            if (root instanceof Element && root.matches(selector) && (!onlyVisible || visible(root))) return root;\n            const elements = Array.from(root.querySelectorAll(selector));\n            const element = onlyVisible ? elements.find(visible) : elements[0];\n            if (element) return element;\n        }\n        return null;\n    };\n    const firstText = (root, selectors) => {\n        const element = firstElement(root, selectors);\n        return clean(element?.getAttribute('title') || element?.innerText || element?.textContent);\n    };\n    const firstHref = (root, selectors) => {\n        const element = firstElement(root, selectors);\n        return element?.href || element?.closest('a')?.href || '';\n    };\n    const structuredJob = () => {\n        const findJobPosting = value => {\n            if (!value || typeof value !== 'object') return null;\n            if (value['@type'] === 'JobPosting' || (Array.isArray(value['@type']) && value['@type'].includes('JobPosting'))) return value;\n            if (Array.isArray(value)) {\n                for (const item of value) {\n                    const found = findJobPosting(item);\n                    if (found) return found;\n                }\n                return null;\n            }\n            for (const key of ['@graph', 'mainEntity', 'itemListElement']) {\n                const found = findJobPosting(value[key]);\n                if (found) return found;\n            }\n            return null;\n        };\n        for (const script of document.querySelectorAll('script[type=\"application/ld+json\"]')) {\n            try {\n                const parsed = JSON.parse(script.textContent || '{}');\n                const job = findJobPosting(parsed);\n                if (job) return job;\n            } catch (error) {\n                // 非标准 JSON-LD 继续使用 DOM 兜底。\n            }\n        }\n        return {};\n    };\n    const htmlToText = value => {\n        const container = document.createElement('div');\n        container.innerHTML = String(value || '');\n        return clean(container.innerText || container.textContent);\n    };\n    const detailBodyText = () => {\n        if (platform === 'job51') {\n            const structuredDescription = htmlToText(structuredJob()?.description);\n            const candidates = [];\n            if (structuredDescription) candidates.push({text: structuredDescription, priority: 6});\n            for (const [selectorIndex, selector] of definition.detailBody.entries()) {\n                for (const element of document.querySelectorAll(selector)) {\n                    const text = clean(element.innerText || element.textContent);\n                    if (text.length < 40 || text.length > 30000) continue;\n                    if (/热门城市.*友情链接.*关于我们/.test(text)) continue;\n                    candidates.push({text, priority: definition.detailBody.length - selectorIndex});\n                }\n            }\n            candidates.sort((left, right) => {\n                const leftPreferred = /职位描述|岗位职责|任职要求|工作内容|职位要求/.test(left.text);\n                const rightPreferred = /职位描述|岗位职责|任职要求|工作内容|职位要求/.test(right.text);\n                return Number(rightPreferred) - Number(leftPreferred)\n                    || right.priority - left.priority\n                    || right.text.length - left.text.length;\n            });\n            return candidates[0]?.text || '';\n        }\n        if (platform !== 'zhaopin') return firstText(document, definition.detailBody);\n        const cards = Array.from(document.querySelectorAll('.job-detail-card'));\n        const candidates = [];\n        for (const card of cards) {\n            if (card.matches('.job-company-info-card') || card.querySelector('.job-company-info,.job-detail-publisher')) continue;\n            const title = firstText(card, ['.job-detail-card__title', '.job-detail-card__header']);\n            const body = firstText(card, ['.job-detail-card__body']);\n            if (!body) continue;\n            const preferred = /职位描述|职位详情|岗位职责|任职要求|岗位要求|工作内容/.test(title);\n            candidates.push({body, preferred, length: body.length});\n        }\n        candidates.sort((left, right) => Number(right.preferred) - Number(left.preferred) || right.length - left.length);\n        return candidates[0]?.body || firstText(document, definition.detailBody);\n    };\n    const normalizeCompany = value => {\n        const company = clean(value).replace(/^(公司名称|所属公司)[：:]?\\s*/, '');\n        return invalidCompanies.has(company) ? '' : company;\n    };\n    const validJobTitle = value => {\n        const title = clean(value);\n        if (!title || title.length > 160) return '';\n        if (/^(APP下载|下载APP|职位搜索|招聘信息|前程无忧|招聘网|找工作|找不到该页)$/i.test(title)) return '';\n        return title;\n    };\n    const validSalaryText = value => {\n        const salary = clean(value);\n        if (!salary) return '';\n        if (/^(面议|薪资面议|薪资保密)$/i.test(salary)) return salary;\n        const matched = salary.match(\n            /\\d+(?:\\.\\d+)?\\s*(?:元|[Kk]|千|万)?\\s*(?:-|–|—|~|至)\\s*\\d+(?:\\.\\d+)?\\s*(?:元|[Kk]|千|万)(?:\\s*\\/\\s*(?:天|月|年)|\\s*[·x×]\\s*\\d+\\s*薪)?/,\n        );\n        return matched?.[0] || '';\n    };\n    const firstSalary = (root, selectors) => {\n        for (const selector of selectors) {\n            for (const element of root.querySelectorAll(selector)) {\n                const salary = validSalaryText(element.innerText || element.textContent);\n                if (salary) return salary;\n            }\n        }\n        return '';\n    };\n\n    const liveAttemptKey = job => `${normalizeIdentity(job?.company)}|${normalizeIdentity(job?.title)}`;\n    const recentLiveAttempts = attempts => (Array.isArray(attempts) ? attempts : []).filter(item => {\n        const clickedAt = Date.parse(item?.clickedAt || '');\n        return Number.isFinite(clickedAt) && Date.now() - clickedAt < LIVE_ATTEMPT_TTL_MS;\n    });\n    const hasLiveAttempt = async job => {\n        const attempts = await gmGet(LIVE_ATTEMPTS_KEY, []);\n        const recent = recentLiveAttempts(attempts);\n        if (recent.length !== (Array.isArray(attempts) ? attempts.length : 0)) await gmSet(LIVE_ATTEMPTS_KEY, recent);\n        return recent.some(item => item?.key === liveAttemptKey(job));\n    };\n    const rememberLiveAttempt = async (job, decision, actionLabel) => {\n        const attempts = await gmGet(LIVE_ATTEMPTS_KEY, []);\n        const record = {\n            key: liveAttemptKey(job),\n            company: job.company,\n            title: job.title,\n            decisionId: decision.decisionId,\n            actionLabel,\n            clickedAt: new Date().toISOString(),\n        };\n        const next = [record, ...recentLiveAttempts(attempts).filter(item => item?.key !== record.key)].slice(0, 500);\n        await gmSet(LIVE_ATTEMPTS_KEY, next);\n    };\n    const forgetLiveAttempt = async job => {\n        const attempts = await gmGet(LIVE_ATTEMPTS_KEY, []);\n        const key = liveAttemptKey(job);\n        await gmSet(LIVE_ATTEMPTS_KEY, (Array.isArray(attempts) ? attempts : []).filter(item => item?.key !== key));\n    };\n    const requestLocal = (path, method = 'GET', data = null) => new Promise((resolve, reject) => {\n        GM_xmlhttpRequest({\n            method,\n            url: `${SERVER}${path}`,\n            headers: {'Content-Type': 'application/json'},\n            data: data === null ? undefined : JSON.stringify(data),\n            timeout: 30000,\n            onload: response => {\n                if (response.status < 200 || response.status >= 300) {\n                    reject(new Error(`本机接口 ${path} 返回 ${response.status}`));\n                    return;\n                }\n                try { resolve(JSON.parse(response.responseText)); }\n                catch (error) { reject(new Error(`本机接口 ${path} 返回无效 JSON`)); }\n            },\n            ontimeout: () => reject(new Error(`本机接口 ${path} 请求超时`)),\n            onerror: () => reject(new Error(`无法连接本机接口 ${path}`)),\n        });\n    });\n    const syncLiveAttemptReset = async () => {\n        const control = await requestLocal('/api/job-history/control');\n        const resetToken = clean(control?.resetToken);\n        const knownToken = clean(await gmGet(LIVE_ATTEMPTS_CONTROL_KEY, ''));\n        if (resetToken && resetToken !== knownToken) {\n            await gmSet(LIVE_ATTEMPTS_KEY, []);\n            await gmSet(LIVE_ATTEMPTS_CONTROL_KEY, resetToken);\n            await addLog('已从控制台同步清空七天去重记录');\n        }\n    };\n    const logAction = data => requestLocal('/log-action', 'POST', {platform, scene: 'platform_full_test', ...data}).catch(() => null);\n\n    const detailMatchesRequest = request => {\n        if (!request || request.platform !== platform || !request.url) return false;\n        if (Date.now() - Number(request.createdAt || 0) > 60000) return false;\n        try {\n            const expected = new URL(request.url);\n            const expectedToken = expected.pathname.split('/').filter(Boolean).pop()?.split('.')[0];\n            return expectedToken && location.pathname.includes(expectedToken);\n        } catch (error) {\n            return false;\n        }\n    };\n    const waitForDetail = async () => {\n        const started = Date.now();\n        while (Date.now() - started < 15000) {\n            const detailText = detailBodyText();\n            // 智联会先渲染一行 SEO 摘要，再异步加载完整 JD，不能看到摘要就立刻回传。\n            if (detailText.length >= 120) return;\n            if (Date.now() - started >= 5000 && (detailText || structuredJob()?.description)) return;\n            await sleep(300);\n        }\n    };\n    const extractDetailPage = request => {\n        const structured = structuredJob();\n        const structuredCompany = structured?.hiringOrganization?.name || structured?.company?.name;\n        const body = detailBodyText() || htmlToText(structured?.description);\n        const extractedTitle = validJobTitle(clean(structured?.title))\n            || validJobTitle(firstText(document, definition.detailTitle));\n        return {\n            requestId: request.id,\n            platform,\n            externalId: request.externalId,\n            url: location.href,\n            title: extractedTitle || request.title || '',\n            company: normalizeCompany(firstText(document, definition.detailCompany) || structuredCompany),\n            salary: firstSalary(document, definition.detailSalary) || validSalaryText(structured?.baseSalary?.value),\n            detail: body,\n            detailSource: body ? 'detail_page' : 'missing',\n            detailLength: body.length,\n            extractedAt: new Date().toISOString(),\n        };\n    };\n    const runDetailWorker = async () => {\n        const request = await gmGet(DETAIL_REQUEST_KEY);\n        if (!detailMatchesRequest(request)) return false;\n        await waitForDetail();\n        await gmSet(DETAIL_RESPONSE_KEY, extractDetailPage(request));\n        await sleep(200);\n        window.close();\n        return true;\n    };\n\n    const createPanel = () => {\n        const ctn = document.createElement('div');\n        const btnBox = document.createElement('div');\n        const clearBtn = document.createElement('div');\n        const runBtn = document.createElement('div');\n        const foldBtn = document.createElement('div');\n        const msgList = document.createElement('div');\n        ctn.id = 'resume-agent-platform-runner';\n        ctn.style.cssText = 'position:fixed;bottom:16px;left:16px;width:380px;background-color:rgba(0,0,0,.5);color:#fff;z-index:2147483647;font-size:14px;border-radius:10px;font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif';\n        btnBox.style.cssText = 'width:380px;height:32px;display:flex;align-items:center;justify-content:flex-end';\n        clearBtn.style.cssText = runBtn.style.cssText = foldBtn.style.cssText = 'width:60px;height:32px;line-height:32px;text-align:center;cursor:pointer;user-select:none';\n        msgList.style.cssText = 'box-sizing:border-box;width:380px;height:240px;padding:2px 12px 8px;overflow-y:auto;display:flex;flex-direction:column;gap:4px';\n        clearBtn.textContent = '清空';\n        runBtn.textContent = '开始';\n        foldBtn.textContent = '收起';\n        ctn.append(btnBox, msgList);\n        btnBox.append(clearBtn, runBtn, foldBtn);\n        document.body.appendChild(ctn);\n        foldBtn.addEventListener('click', () => {\n            const expanded = foldBtn.textContent === '收起';\n            msgList.style.height = expanded ? '32px' : '240px';\n            foldBtn.textContent = expanded ? '展开' : '收起';\n            msgList.scrollTop = msgList.scrollHeight;\n        });\n        return {ctn, clearBtn, runBtn, foldBtn, list: msgList};\n    };\n\n    let ui = null;\n    let running = false;\n    const renderLogs = lines => {\n        ui.list.replaceChildren();\n        for (const message of lines) {\n            const item = document.createElement('div');\n            item.textContent = message;\n            ui.list.appendChild(item);\n        }\n        ui.list.scrollTop = ui.list.scrollHeight;\n    };\n    const addLog = async message => {\n        const lines = await gmGet(LOG_KEY, []);\n        const next = [...(Array.isArray(lines) ? lines : []), String(message)].slice(-MAX_LOG_LINES);\n        await gmSet(LOG_KEY, next);\n        if (ui) renderLogs(next);\n    };\n    const divider = () => addLog('----------------------------------------');\n    const clearLogs = async () => {\n        await gmSet(LOG_KEY, []);\n        renderLogs([]);\n    };\n    const setRunButton = state => {\n        if (!ui) return;\n        ui.runBtn.textContent = state?.active ? (state.paused ? '继续' : '暂停') : '开始';\n    };\n    const navigationType = () => {\n        const entry = performance.getEntriesByType?.('navigation')?.[0];\n        return entry?.type || 'navigate';\n    };\n\n    const authState = () => {\n        if (/login|passport/i.test(location.pathname)) return '未登录';\n        if (getCards().length) return '已进入岗位列表';\n        if (firstElement(document, definition.loginMarkers, true)) return '已登录';\n        return '登录状态待页面确认';\n    };\n    const setInputValue = (input, value) => {\n        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;\n        if (setter) setter.call(input, value); else input.value = value;\n        input.dispatchEvent(new Event('input', {bubbles: true}));\n        input.dispatchEvent(new Event('change', {bubbles: true}));\n    };\n    const findTextButton = text => Array.from(document.querySelectorAll('button,a')).find(element => visible(element) && clean(element.innerText) === text);\n    const readState = async () => {\n        const state = await gmGet(RUN_STATE_KEY, {});\n        if (state?.platform !== platform) return {};\n        // 开关单独保存，评分请求返回后的进度写入不能覆盖用户刚点的暂停。\n        const control = await gmGet(RUN_STATE_KEY + ':pause:' + platform);\n        return control && control.startedAt === state.startedAt\n            ? {...state, paused: control.paused}\n            : state;\n    };\n    const saveState = state => gmSet(RUN_STATE_KEY, {...state, platform, updatedAt: Date.now()});\n    const claimState = async state => {\n        const claimed = {...state, ownerId: INSTANCE_ID};\n        await saveState(claimed);\n        return claimed;\n    };\n    const waitIfPaused = async () => {\n        while (true) {\n            const state = await readState();\n            if (!state.active) throw new Error('运行已停止');\n            if (state.ownerId && state.ownerId !== INSTANCE_ID) throw new Error('运行已由新页面接管');\n            if (!state.paused) return state;\n            await sleep(350);\n        }\n    };\n    const applySearch = async (keyword, state) => {\n        const input = firstElement(document, definition.searchInputs, true);\n        if (!input) throw new Error('没有找到搜索输入框，请进入岗位搜索页');\n        setInputValue(input, keyword);\n        let next = {...state, phase: 'collect', currentKeyword: keyword, searchStartedAt: Date.now(), pendingNavigation: false};\n        await saveState(next);\n        await addLog(`本轮搜索关键词：${keyword}`);\n        if (platform === 'job51') {\n            // 前程无忧搜索按钮的站内跳转不会稳定地让用户脚本继续执行。\n            // 直接保留城市、薪资等现有查询参数，只替换关键词并进行完整页面导航；\n            // 新页面会从已保存的 collect 状态自动续跑。\n            const currentUrl = new URL(location.href);\n            const target = new URL('https://we.51job.com/pc/search');\n            // 只继承搜索页已有的城市、薪资等筛选参数，不能继承 www/裸域名，\n            // 否则 51job.com/pc/search 会被重定向到 /in/missing.php。\n            if (currentUrl.pathname === '/pc/search') {\n                for (const [name, value] of currentUrl.searchParams.entries()) {\n                    target.searchParams.append(name, value);\n                }\n            }\n            target.searchParams.set('keyword', keyword);\n            if (!target.searchParams.has('searchType')) target.searchParams.set('searchType', '2');\n            const currentKeyword = clean(currentUrl.searchParams.get('keyword'));\n            if (normalizeIdentity(currentKeyword) === normalizeIdentity(keyword)) {\n                await addLog('当前页面已经是目标搜索词，直接扫描岗位列表');\n                await sleep(800);\n                return next;\n            }\n            next = {...next, pendingNavigation: true, navigationTarget: target.toString()};\n            await saveState(next);\n            await addLog('正在打开下一搜索结果页，页面加载后将自动继续');\n            await waitIfPaused();\n            location.assign(target.toString());\n            // 当前文档仍可能短暂保留旧页面 DOM，必须立刻交给新页面实例接管，\n            // 不能继续把首页推荐或上一关键词卡片当作新搜索结果。\n            throw new Error('运行已由新页面接管');\n        }\n        const button = firstElement(document, definition.searchButtons, true) || findTextButton('搜索');\n        if (!button) throw new Error('没有找到搜索按钮');\n        button.click();\n        await sleep(3500);\n        return next;\n    };\n    const canonicalJobUrl = value => {\n        if (!clean(value)) return '';\n        try {\n            const url = new URL(value, location.href);\n            return `${url.origin}${url.pathname}`.replace(/\\/$/, '');\n        } catch (error) {\n            return clean(value).split(/[?#]/)[0].replace(/\\/$/, '');\n        }\n    };\n    const is51JobDetailUrl = value => {\n        const url = canonicalJobUrl(value);\n        return /^https:\\/\\/jobs\\.51job\\.com\\/[^?#]+\\/\\d+\\.html$/i.test(url) ? url : '';\n    };\n    const is51JobCampusUrl = value => {\n        try {\n            const hostname = new URL(value, location.href).hostname.toLowerCase();\n            return hostname === 'xy.51job.com'\n                || hostname === 'campus.51job.com'\n                || hostname === 'young.51job.com'\n                || hostname === 'yingjiesheng.com'\n                || hostname.endsWith('.yingjiesheng.com');\n        } catch (error) {\n            return false;\n        }\n    };\n    const build51JobSearchApiUrl = (keyword, limit, pageNumber) => {\n        const resourceEntries = Array.from(performance.getEntriesByType?.('resource') || []).reverse();\n        const observed = resourceEntries.find(entry => {\n            try {\n                const url = new URL(entry.name);\n                return url.origin === 'https://we.51job.com' && url.pathname === '/api/job/search-pc'\n                    && normalizeIdentity(url.searchParams.get('keyword')) === normalizeIdentity(keyword)\n                    && Number(url.searchParams.get('pageNum') || 1) === pageNumber;\n            }\n            catch (error) { return false; }\n        });\n        const url = observed\n            ? new URL(observed.name)\n            : new URL('https://we.51job.com/api/job/search-pc');\n        if (observed) {\n            url.searchParams.set('timestamp', String(Date.now()));\n            return url.toString();\n        }\n        const pageUrl = new URL(location.href);\n        const filterNames = [\n            'jobArea', 'jobArea2', 'landmark', 'metro', 'salary', 'workYear',\n            'degree', 'companyType', 'companySize', 'jobType', 'issueDate',\n            'industry', 'function', 'sortType',\n        ];\n        for (const name of filterNames) {\n            if (pageUrl.searchParams.has(name)) url.searchParams.set(name, pageUrl.searchParams.get(name) || '');\n            else if (!url.searchParams.has(name)) url.searchParams.set(name, name === 'jobArea' ? '000000' : '');\n        }\n        url.searchParams.set('api_key', '51job');\n        url.searchParams.set('timestamp', String(Date.now()));\n        url.searchParams.set('keyword', keyword);\n        url.searchParams.set('searchType', pageUrl.searchParams.get('searchType') || '2');\n        url.searchParams.set('pageNum', String(pageNumber));\n        url.searchParams.set('pageSize', String(Math.max(1, Math.min(Math.max(Number(limit) || 20, 20), 50))));\n        url.searchParams.set('source', '1');\n        url.searchParams.set('scene', '7');\n        return url.toString();\n    };\n    const fetch51JobSearchApi = async (keyword, limit, pageNumber) => {\n        if (platform !== 'job51') return [];\n        const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;\n        const apiUrl = build51JobSearchApiUrl(keyword, limit, pageNumber);\n        const response = await pageWindow.fetch(apiUrl, {\n            method: 'GET',\n            credentials: 'include',\n            headers: {Accept: 'application/json'},\n        });\n        const text = await response.text();\n        if (!response.ok) throw new Error(`搜索接口返回 HTTP ${response.status}`);\n        if (text.trim().startsWith('<')) throw new Error('搜索接口触发了前程无忧安全验证');\n        let data;\n        try { data = JSON.parse(text); }\n        catch (error) { throw new Error('搜索接口没有返回有效 JSON'); }\n        if (data?.status !== '1' && data?.status !== 1) {\n            throw new Error(`搜索接口返回失败：${clean(data?.message) || 'unknown'}`);\n        }\n        const items = Array.isArray(data?.resultbody?.job?.items) ? data.resultbody.job.items : [];\n        return items.map((item, index) => {\n            const externalId = String(item?.jobId || `job51-api-${index}`);\n            const detail = htmlToText(item?.jobDescribe);\n            const suppliedUrl = canonicalJobUrl(\n                item?.jobHref || item?.jobUrl || item?.jobDetailUrl || item?.detailUrl || item?.href\n            );\n            const usableJobUrl = /^https:\\/\\/jobs\\.51job\\.com\\/[^?#]+\\/\\d+\\.html$/i.test(suppliedUrl)\n                ? suppliedUrl\n                : '';\n            return {\n                platform,\n                listIndex: index,\n                externalId,\n                // /x/<jobId>.html 会被前程无忧跳到 missing.php，不能作为岗位地址兜底。\n                url: usableJobUrl,\n                title: clean(item?.jobName),\n                company: normalizeCompany(item?.fullCompanyName || item?.companyName),\n                shortCompany: normalizeCompany(item?.companyName),\n                salary: validSalaryText(item?.provideSalaryString),\n                detail,\n                detailSource: detail.length >= 40 ? 'search_api' : 'search_api_summary',\n                detailLength: detail.length,\n            };\n        }).filter(job => job.title);\n    };\n    const fallbackCardsFromJobLinks = () => {\n        const selectors = platform === 'zhaopin'\n            ? 'a[href*=\"jobdetail\"],a[href*=\"jobs.zhaopin.com\"],a[href*=\"/job/\"]'\n            : 'a[href*=\"jobs.51job.com/\"][href*=\".html\"]:not([href*=\"/all/co\"])';\n        const links = Array.from(document.querySelectorAll(selectors)).filter(visible);\n        const cards = [];\n        const seenHrefs = new Set();\n        for (const link of links) {\n            const href = canonicalJobUrl(link.href || '');\n            if (!href || seenHrefs.has(href)) continue;\n            if (platform === 'job51' && !/\\/\\d+\\.html$/i.test(new URL(href).pathname)) continue;\n            seenHrefs.add(href);\n            if (platform === 'job51') {\n                const ancestors = [link, link.parentElement, link.parentElement?.parentElement,\n                    link.parentElement?.parentElement?.parentElement, link.parentElement?.parentElement?.parentElement?.parentElement]\n                    .filter(Boolean);\n                const completeCard = ancestors.find(element => (\n                    firstText(element, definition.title) && firstText(element, definition.company)\n                ));\n                cards.push(completeCard || link);\n            } else {\n                // 链接本身就是可靠的最小岗位单元；公司等信息可由详情页补齐。\n                cards.push(link);\n            }\n        }\n        return cards;\n    };\n    const dedupeJobCards = cards => {\n        const selected = new Map();\n        for (const card of cards) {\n            const url = canonicalJobUrl(firstHref(card, definition.link));\n            const title = firstText(card, definition.title)\n                || (card.matches?.('a') ? clean(card.innerText || card.textContent) : '');\n            const company = normalizeCompany(firstText(card, definition.company));\n            const key = url || `${normalizeIdentity(title)}|${normalizeIdentity(company)}`;\n            if (!key) continue;\n            const existing = selected.get(key);\n            const quality = (title ? 2 : 0) + (company ? 4 : 0) + Math.min(2, clean(card.innerText || card.textContent).length / 200);\n            if (!existing || quality > existing.quality) selected.set(key, {card, quality});\n        }\n        return Array.from(selected.values(), item => item.card);\n    };\n    function getCards() {\n        if (platform === 'job51') {\n            // 前程无忧新版主搜索结果是无链接的 .joblist-item；带 jobs.51job.com\n            // 链接的是右侧推荐区，不能作为主列表，否则会把公共区域误判为职位详情。\n            return Array.from(document.querySelectorAll('.joblist-item')).filter(card => (\n                visible(card) && firstText(card, definition.title)\n            ));\n        }\n        let best = [];\n        for (const selector of definition.cards) {\n            const cards = Array.from(document.querySelectorAll(selector)).filter(card => (\n                visible(card) && (firstHref(card, definition.link) || firstText(card, definition.title))\n            ));\n            if (cards.length > best.length) best = cards;\n        }\n        const linkCards = fallbackCardsFromJobLinks();\n        const candidates = best.length ? best : linkCards;\n        return dedupeJobCards(candidates);\n    }\n    const elementSignature = element => {\n        if (!element) return '';\n        const classes = String(element.className || '').split(/\\s+/).filter(Boolean).slice(0, 4).join('.');\n        return `${element.tagName.toLowerCase()}${element.id ? `#${element.id}` : ''}${classes ? `.${classes}` : ''}`;\n    };\n    const collectListDiagnostics = () => {\n        const linkSelector = platform === 'zhaopin'\n            ? 'a[href*=\"jobdetail\"],a[href*=\"jobs.zhaopin.com\"],a[href*=\"/job/\"]'\n            : 'a[href*=\"jobs.51job.com/\"][href*=\".html\"]:not([href*=\"/all/co\"])';\n        const links = Array.from(document.querySelectorAll(linkSelector)).filter(visible);\n        return {\n            path: location.pathname,\n            title: clean(document.title),\n            selectorCounts: definition.cards.map(selector => ({selector, count: document.querySelectorAll(selector).length})),\n            visibleJobLinkCount: links.length,\n            linkSamples: links.slice(0, 8).map(link => ({\n                text: clean(link.innerText || link.textContent).slice(0, 100),\n                path: (() => { try { return new URL(link.href).pathname; } catch (error) { return ''; } })(),\n                ancestry: [link, link.parentElement, link.parentElement?.parentElement, link.parentElement?.parentElement?.parentElement]\n                    .filter(Boolean).map(elementSignature),\n            })),\n        };\n    };\n    const collectStructureDiagnostics = () => {\n        const root = document.querySelector('main') || document.body;\n        const groups = new Map();\n        const jobLikePattern = /(\\d+(?:\\.\\d+)?\\s*[-~—至]\\s*\\d+(?:\\.\\d+)?\\s*(?:k|K|千|万|元)|面议|经验不限|学历|招聘)/;\n        const sanitizeSample = value => clean(value)\n            .replace(/1[3-9]\\d{9}/g, '[手机号已隐藏]')\n            .replace(/[\\w.+-]+@[\\w.-]+\\.[A-Za-z]{2,}/g, '[邮箱已隐藏]');\n        const elements = Array.from(root.querySelectorAll('*')).filter(visible).slice(0, 10000);\n        for (const element of elements) {\n            const text = clean(element.innerText || element.textContent);\n            if (text.length < 8 || text.length > 1200 || !jobLikePattern.test(text)) continue;\n            const signature = elementSignature(element);\n            if (!signature || signature === 'div' || signature === 'span') continue;\n            const item = groups.get(signature) || {signature, count: 0, samples: [], dataAttributes: new Set()};\n            item.count += 1;\n            if (item.samples.length < 3) item.samples.push(sanitizeSample(text).slice(0, 180));\n            for (const name of element.getAttributeNames?.() || []) {\n                if (name.startsWith('data-')) item.dataAttributes.add(name);\n            }\n            groups.set(signature, item);\n        }\n        const repeatedStructures = Array.from(groups.values())\n            .filter(item => item.count >= 2)\n            .sort((left, right) => right.count - left.count)\n            .slice(0, 30)\n            .map(item => ({...item, dataAttributes: Array.from(item.dataAttributes).slice(0, 12)}));\n        const resourcePaths = [];\n        const seenResources = new Set();\n        for (const entry of performance.getEntriesByType?.('resource') || []) {\n            try {\n                const url = new URL(entry.name);\n                const safePath = `${url.origin}${url.pathname}`;\n                if (!/(job|position|search|recommend|sou|api)/i.test(safePath) || seenResources.has(safePath)) continue;\n                seenResources.add(safePath);\n                resourcePaths.push({path: safePath, type: entry.initiatorType || ''});\n            } catch (error) {\n                // 忽略浏览器内部或无效资源地址。\n            }\n            if (resourcePaths.length >= 50) break;\n        }\n        const nextData = window.__NEXT_DATA__;\n        return {\n            path: location.pathname,\n            elementCount: elements.length,\n            repeatedStructures,\n            resourcePaths,\n            frameworkState: nextData ? {\n                nextDataPresent: true,\n                page: nextData.page || '',\n                topLevelKeys: Object.keys(nextData).slice(0, 20),\n                propsKeys: Object.keys(nextData.props || {}).slice(0, 20),\n            } : {nextDataPresent: false},\n        };\n    };\n    const pageDiagnostics = () => {\n        const jobLinkSelector = platform === 'zhaopin'\n            ? 'a[href*=\"jobdetail\"],a[href*=\"jobs.zhaopin.com\"],a[href*=\"/job/\"]'\n            : 'a[href*=\"jobs.51job.com/\"][href*=\".html\"]:not([href*=\"/all/co\"])';\n        return `地址=${location.pathname}｜候选职位链接=${document.querySelectorAll(jobLinkSelector).length}｜页面标题=${clean(document.title)}`;\n    };\n    const loadCards = async targetCount => {\n        let cards = getCards();\n        let stableRounds = 0;\n        for (let round = 0; round < 24; round += 1) {\n            await waitIfPaused();\n            if (cards.length >= targetCount || stableRounds >= 3) break;\n            const previousCount = cards.length;\n            window.scrollBy({top: Math.max(500, window.innerHeight * 0.8), behavior: 'smooth'});\n            await sleep(650);\n            cards = getCards();\n            stableRounds = cards.length > previousCount ? 0 : stableRounds + 1;\n        }\n        return cards;\n    };\n    const advanceResultsPage = async state => {\n        if (Number(state.pageAdvanceCount || 0) >= 50) return false;\n        const candidate = firstElement(document, [\n            '.ant-pagination-next:not(.ant-pagination-disabled) button',\n            '.pagination .next:not(.disabled) a',\n            '.pager .next:not(.disabled) a',\n            'button[aria-label*=\"下一页\"]',\n            'a[rel=\"next\"]',\n        ], true);\n        const button = candidate || findTextButton('下一页');\n        if (!button || button.disabled || button.getAttribute?.('aria-disabled') === 'true'\n            || /disabled/.test(String(button.className || button.parentElement?.className || ''))) return false;\n        const signature = () => getCards().slice(0, 3).map(card =>\n            `${firstHref(card, definition.link)}|${firstText(card, definition.title)}`).join('\\n');\n        const beforeUrl = location.href;\n        const beforeCards = signature();\n        await saveState({...state, pageAdvanceCount: Number(state.pageAdvanceCount || 0) + 1});\n        await waitIfPaused();\n        button.click();\n        for (let attempt = 0; attempt < 12; attempt += 1) {\n            await sleep(300);\n            if (location.href !== beforeUrl || signature() !== beforeCards) {\n                await addLog(`当前搜索词尚未达到查看额度，继续下一页`);\n                // 普通跳转会销毁旧页面；站内路由只改 URL 时仍需由当前页面续跑。\n                setTimeout(() => runEngine(), 0);\n                return true;\n            }\n        }\n        await addLog('点击下一页后未识别到页面变化，结束当前搜索词');\n        return false;\n    };\n    const capture51JobDetailUrl = async card => {\n        if (platform !== 'job51') return '';\n        // 只读 DOM 中已有的地址，不再点击岗位标题来拦截 window.open。\n        // 部分校招岗位点击标题会跳到前程无忧旗下的应届生平台，既破坏当前任务，\n        // 也无法继续使用主站的详情页解析与投递逻辑。\n        const candidates = [card, ...Array.from(card.querySelectorAll('*'))];\n        for (const element of candidates) {\n            for (const attribute of ['href', 'data-href', 'data-url', 'data-job-url', 'data-link']) {\n                const url = is51JobDetailUrl(element.getAttribute?.(attribute));\n                if (url) return url;\n            }\n        }\n        const html = String(card.outerHTML || '').replace(/\\\\\\//g, '/');\n        const embedded = html.match(/https?:\\/\\/jobs\\.51job\\.com\\/[^“”\"'<>\\s]+\\/\\d+\\.html/i)?.[0];\n        return is51JobDetailUrl(embedded);\n    };\n    const findMatching51JobDetailUrl = (title, company) => {\n        if (platform !== 'job51') return '';\n        const titleIdentity = normalizeIdentity(title);\n        if (titleIdentity.length < 4) return '';\n        const companyIdentity = normalizeIdentity(company)\n            .replace(/(?:有限责任公司|股份有限公司|有限公司|集团公司|集团|公司)$/g, '');\n        const matches = [];\n        for (const link of document.querySelectorAll('a[href*=\"jobs.51job.com/\"][href*=\".html\"]:not([href*=\"/all/co\"])')) {\n            const url = canonicalJobUrl(link.href || '');\n            if (!/^https:\\/\\/jobs\\.51job\\.com\\/[^?#]+\\/\\d+\\.html$/i.test(url)) continue;\n            const textIdentity = normalizeIdentity(link.innerText || link.textContent);\n            if (!textIdentity.includes(titleIdentity)) continue;\n            matches.push({url, textIdentity});\n        }\n        if (companyIdentity.length >= 4) {\n            const companyMatches = matches.filter(item => item.textIdentity.includes(companyIdentity));\n            if (companyMatches.length === 1) return companyMatches[0].url;\n        }\n        return '';\n    };\n    const extractCard = async (card, index) => {\n        const title = firstText(card, definition.title)\n            || (card.matches?.('a') ? clean(card.innerText || card.textContent) : '');\n        const company = normalizeCompany(firstText(card, definition.company));\n        const salary = firstSalary(card, definition.salary)\n            || (platform === 'job51' ? validSalaryText(card.innerText || card.textContent) : '');\n        const directUrl = canonicalJobUrl(firstHref(card, definition.link));\n        const capturedUrl = directUrl || await capture51JobDetailUrl(card);\n        const externalCampusUrl = Array.from(card.querySelectorAll('a[href]'))\n            .map(link => link.href || link.getAttribute('href') || '')\n            .find(is51JobCampusUrl) || '';\n        // 主列表本身无链接时，允许和页面已有标准岗位链接按“岗位名 + 公司”精确对应。\n        // 不直接把右侧推荐区当列表，避免重新引入重复卡片和 APP 下载等公共内容。\n        let url = capturedUrl;\n        let externalId = `${platform}-${index}`;\n        try { externalId = new URL(url).pathname.split('/').filter(Boolean).pop() || externalId; } catch (error) {}\n        if (platform === 'job51') {\n            const node = card.matches('[data-jobid],[data-job-id]') ? card : card.querySelector('[data-jobid],[data-job-id]');\n            const id = node?.getAttribute('data-jobid') || node?.getAttribute('data-job-id');\n            if (!url && !id && !externalCampusUrl) url = findMatching51JobDetailUrl(title, company);\n            const linkId = is51JobDetailUrl(capturedUrl)?.match(/\\/(\\d+)\\.html$/)?.[1];\n            if (/^\\d+$/.test(id || '')) {\n                externalId = id;\n                if (linkId && linkId !== id) url = '';\n            }\n            else if (linkId) externalId = linkId;\n        }\n        return {\n            platform, externalId, url, title, company, salary,\n            detail: clean(card.innerText || card.textContent),\n            detailSource: externalCampusUrl ? 'external_campus_summary' : 'job_card',\n            externalCampusUrl,\n        };\n    };\n    const fetchInlineZhaopinDetail = async (cardJob, card) => {\n        card.scrollIntoView({block: 'center'});\n        await sleep(180);\n        const titleTarget = firstElement(card, ['.job-card__name', '.job-card__title-row']);\n        const clickTargets = [card, titleTarget, card].filter(Boolean);\n        for (const [attempt, clickTarget] of clickTargets.entries()) {\n            // 某些智联卡片把监听器绑在卡片本体，另一些版本绑在标题区域。\n            // 先用原生 click，失败后再补齐完整鼠标事件序列；不传油猴包装的 window。\n            clickTarget.click();\n            if (attempt > 0) {\n                for (const type of ['mousedown', 'mouseup', 'click']) {\n                    clickTarget.dispatchEvent(new MouseEvent(type, {bubbles: true, cancelable: true}));\n                }\n            }\n            const attemptStarted = Date.now();\n            while (Date.now() - attemptStarted < 4500) {\n                await waitIfPaused();\n                const title = firstText(document, definition.detailTitle);\n                const company = normalizeCompany(firstText(document, definition.detailCompany));\n                const body = detailBodyText();\n                const normalizedTitle = normalizeIdentity(title);\n                const normalizedCardTitle = normalizeIdentity(cardJob.title);\n                const normalizedCompany = normalizeIdentity(company);\n                const normalizedCardCompany = normalizeIdentity(cardJob.company);\n                const isOutsourcedClient = /^客户公司[：:]/.test(company);\n                const titleMatched = normalizedTitle && normalizedCardTitle\n                    && (normalizedTitle.includes(normalizedCardTitle) || normalizedCardTitle.includes(normalizedTitle));\n                const companyMatched = isOutsourcedClient || !normalizedCardCompany || !normalizedCompany\n                    || normalizedCompany.includes(normalizedCardCompany)\n                    || normalizedCardCompany.includes(normalizedCompany);\n                if (titleMatched && companyMatched && body.length >= 40) {\n                    const resolvedCompany = isOutsourcedClient && cardJob.company\n                        ? `${cardJob.company}（${company}）`\n                        : company || cardJob.company;\n                    return {\n                        ...cardJob,\n                        title: title || cardJob.title,\n                        company: resolvedCompany,\n                        clientCompany: isOutsourcedClient ? company.replace(/^客户公司[：:]\\s*/, '') : '',\n                        salary: firstSalary(document, definition.detailSalary) || cardJob.salary,\n                        detail: body || cardJob.detail,\n                        detailSource: 'inline_detail_panel',\n                        detailLength: body.length,\n                        detailAttempts: attempt + 1,\n                    };\n                }\n                await sleep(300);\n            }\n        }\n        return {\n            ...cardJob,\n            detailSource: 'job_card_inline_timeout',\n            detailLength: clean(cardJob.detail).length,\n            observedTitle: firstText(document, definition.detailTitle),\n            observedCompany: normalizeCompany(firstText(document, definition.detailCompany)),\n            observedDetailLength: detailBodyText().length,\n            cardStructure: Array.from(card.children).slice(0, 12).map(elementSignature),\n        };\n    };\n    const fetchDetail = async (cardJob, card) => {\n        if (platform === 'zhaopin' && card?.matches?.('.job-card')) {\n            return fetchInlineZhaopinDetail(cardJob, card);\n        }\n        if (!cardJob.url) return cardJob;\n        const request = {\n            id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,\n            platform,\n            externalId: cardJob.externalId,\n            url: cardJob.url,\n            title: cardJob.title,\n            company: cardJob.company,\n            createdAt: Date.now(),\n        };\n        await gmDelete(DETAIL_RESPONSE_KEY);\n        await gmSet(DETAIL_REQUEST_KEY, request);\n        const detailTab = GM_openInTab(cardJob.url, {active: false, insert: true, setParent: true});\n        const started = Date.now();\n        try {\n            while (Date.now() - started < 22000) {\n                await waitIfPaused();\n                const response = await gmGet(DETAIL_RESPONSE_KEY);\n                if (response?.requestId === request.id) {\n                    return {\n                        ...cardJob,\n                        ...response,\n                        // 前程无忧详情页顶部存在“APP下载”等通用标题，卡片岗位名更可靠。\n                        title: platform === 'job51' ? cardJob.title : response.title || cardJob.title,\n                        company: response.company || cardJob.company,\n                        salary: response.salary || cardJob.salary,\n                        detail: response.detail || cardJob.detail,\n                    };\n                }\n                await sleep(400);\n            }\n            return {...cardJob, detailSource: 'job_card_timeout'};\n        } finally {\n            if (detailTab?.close) detailTab.close();\n            await gmDelete(DETAIL_REQUEST_KEY);\n        }\n    };\n    const visibleElements = selectors => selectors.flatMap(selector => (\n        Array.from(document.querySelectorAll(selector)).filter(visible)\n    ));\n    const findActionByText = (pattern, root = document) => Array.from(root.querySelectorAll('button,a,[role=\"button\"]'))\n        .find(element => visible(element) && pattern.test(clean(element.innerText || element.textContent)));\n    const findZhaopinContactAction = () => {\n        const selectors = [\n            '.job-detail-summary__prechat button', '.job-detail-summary__prechat',\n            '.job-detail-chat__btn', '.job-detail-summary button',\n        ];\n        const pattern = /^(立即沟通|马上沟通|发起沟通|继续沟通|在线沟通|去沟通|立即投递|投递职位|申请职位|立即申请)$/;\n        return visibleElements(selectors).find(element => pattern.test(clean(element.innerText || element.textContent)))\n            || findActionByText(pattern);\n    };\n    const findVisibleDialog = () => visibleElements([\n        '.a-job-apply-workflow', '.a-job-apply-resume-selection-panel', '.a-job-apply-block-panel',\n        '.a-job-apply-error-message-panel', '.a-job-apply-invite-code-panel',\n        '.a-dialog', '.ivu-modal', '[role=\"dialog\"]', '[class*=\"dialog\"]', '[class*=\"modal\"]',\n    ]).find(element => clean(element.innerText || element.textContent).length > 0) || null;\n    const findChatInput = () => visibleElements([\n        'textarea[placeholder*=\"消息\"]', 'textarea[placeholder*=\"沟通\"]',\n        '[class*=\"chat\"] textarea', '[class*=\"message\"] textarea',\n        '[class*=\"chat\"] [contenteditable=\"true\"]', '[class*=\"message\"] [contenteditable=\"true\"]',\n    ])[0] || null;\n    const editableValue = element => clean(element?.matches?.('textarea,input') ? element.value : element?.textContent);\n    const setEditableValue = (element, value) => {\n        if (element.matches('textarea,input')) {\n            const prototype = element.matches('textarea') ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;\n            const setter = Object.getOwnPropertyDescriptor(prototype, 'value')?.set;\n            if (setter) setter.call(element, value); else element.value = value;\n        } else {\n            element.textContent = value;\n        }\n        element.dispatchEvent(new Event('input', {bubbles: true}));\n        element.dispatchEvent(new Event('change', {bubbles: true}));\n    };\n    const contactSuccessText = () => {\n        const greetingModal = visibleElements(['.deliver-greeting-modal'])[0];\n        if (greetingModal) {\n            return clean(firstText(greetingModal, ['.deliver-greeting-modal__title', '.deliver-greeting-modal__content-text'])\n                || greetingModal.innerText || '招呼已发送');\n        }\n        const selectors = ['.a-toast__content', '.ivu-message-notice-content', '[class*=\"toast\"]', '[class*=\"message\"]'];\n        return visibleElements(selectors).map(element => clean(element.innerText || element.textContent))\n            .find(text => /沟通成功|发送成功|招呼已发送|投递成功|申请成功|已投递/.test(text)) || '';\n    };\n    const contactDiagnostics = (button, beforeUrl) => {\n        const candidateSelectors = [\n            '.deliver-greeting-modal', '.a-job-apply-workflow', '[class*=\"job-apply\"]',\n            '.job-detail-chat__popup', '.a-dialog', '.ivu-modal', '[role=\"dialog\"]',\n            '[class*=\"chat\"]', '[class*=\"message\"]',\n        ];\n        const candidates = visibleElements(candidateSelectors).slice(0, 12).map(element => ({\n            node: elementSignature(element),\n            text: clean(element.innerText || element.textContent).slice(0, 180),\n        }));\n        const buttons = Array.from(document.querySelectorAll('button,a,[role=\"button\"]')).filter(visible)\n            .map(element => ({node: elementSignature(element), text: clean(element.innerText || element.textContent).slice(0, 80)}))\n            .filter(item => /沟通|发送|申请|投递|简历|确认|取消|继续|查看/.test(item.text))\n            .slice(0, 16);\n        return {\n            beforeUrl,\n            currentUrl: location.href,\n            urlChanged: location.href !== beforeUrl,\n            actionButton: {\n                node: elementSignature(button),\n                text: clean(button?.innerText || button?.textContent),\n                disabled: !!button?.disabled,\n            },\n            activeElement: elementSignature(document.activeElement),\n            candidates,\n            buttons,\n        };\n    };\n    const waitForContactOutcome = async (button, beforeText, timeoutMs = 15000, ignoredDialog = null) => {\n        const started = Date.now();\n        while (Date.now() - started < timeoutMs) {\n            const successText = contactSuccessText();\n            if (successText) return {type: 'success', detail: successText};\n            const currentText = clean(button?.innerText || button?.textContent);\n            if (currentText !== beforeText && /已沟通|继续沟通|查看沟通|已投递|投递成功|申请成功/.test(currentText)) {\n                return {type: 'success', detail: currentText};\n            }\n            const chatInput = findChatInput();\n            if (chatInput) return {type: 'chat_input', element: chatInput};\n            const dialog = findVisibleDialog();\n            if (dialog && dialog !== ignoredDialog && !ignoredDialog?.contains?.(dialog)) {\n                return {type: 'dialog', element: dialog};\n            }\n            const chatPopup = visibleElements(['.job-detail-chat__popup'])[0];\n            if (chatPopup) return {type: 'unsupported_popup', detail: clean(chatPopup.innerText || chatPopup.textContent).slice(0, 300)};\n            await sleep(300);\n        }\n        return {type: 'unknown', detail: '点击后未识别到成功状态、聊天输入框或确认弹窗'};\n    };\n    const waitForGreetingSent = async (button, beforeText, input, timeoutMs = 12000) => {\n        const started = Date.now();\n        while (Date.now() - started < timeoutMs) {\n            const successText = contactSuccessText();\n            if (successText) return {success: true, detail: successText};\n            const currentText = clean(button?.innerText || button?.textContent);\n            if (currentText !== beforeText && /(?:已发送|发送成功|继续沟通)/.test(currentText)) {\n                return {success: true, detail: currentText};\n            }\n            if (!editableValue(input)) return {success: true, detail: '聊天输入框已清空'};\n            await sleep(300);\n        }\n        return {success: false, reason: '点击发送后未识别到成功状态'};\n    };\n    const completeChatGreeting = async (input, decision, job, autoMode = false) => {\n        const greeting = await waitForPlatformGreeting(input);\n        if (!greeting) return {success: false, reason: '平台未预填招呼语，请在页面手动处理'};\n        const confirmed = autoMode || window.confirm(\n            `智联招聘已打开聊天输入框，平台预填招呼语：\\n\\n${greeting}\\n\\n是否点击“发送”？`\n        );\n        if (!confirmed) return {success: false, cancelled: true, reason: '用户取消发送招呼语'};\n        const container = input.closest('[class*=\"chat\"],[class*=\"dialog\"],[role=\"dialog\"]') || document;\n        const sendButton = findActionByText(/^(发送|确认发送|立即发送)$/, container);\n        if (!sendButton) return {success: false, reason: '已填入招呼语，但没有识别到发送按钮'};\n        const beforeText = clean(sendButton.innerText || sendButton.textContent);\n        sendButton.click();\n        const outcome = await waitForGreetingSent(sendButton, beforeText, input, 12000);\n        return outcome.success\n            ? {...outcome, mode: 'chat_message'}\n            : outcome;\n    };\n    const completeConfirmationDialog = async (dialog, button, decision, job, autoMode = false, allowApplication = false) => {\n        const dialogText = clean(dialog.innerText || dialog.textContent).slice(0, 500);\n        if (/凭证失效|登录(?:已)?失效|登录过期|请重新登录/.test(dialogText)) {\n            return {\n                success: false,\n                authExpired: true,\n                retrySafe: true,\n                reason: `智联登录状态已失效，本次未发送：${dialogText}`,\n            };\n        }\n        if (!allowApplication && /投递|申请|简历|附件/.test(dialogText)) {\n            return {success: false, safeSkip: true, retrySafe: true, reason: `检测到投递或简历流程，已跳过：${dialogText}`};\n        }\n        if (allowApplication && /上传|添加附件|选择本地文件/.test(dialogText)) {\n            return {success: false, reason: `投递弹窗要求上传附件，脚本不会自动选择本地文件：${dialogText}`};\n        }\n        if (!/(?:沟通|招呼|消息|聊天|投递|申请|在线简历)/.test(dialogText)) {\n            return {success: false, reason: `弹窗用途不明确，已停止：${dialogText}`};\n        }\n        const confirmPattern = allowApplication\n            ? /^(确认|确定|立即投递|确认投递|投递|申请|立即申请|继续)$/\n            : /^(确认|确定|发送|确认发送|继续沟通)$/;\n        const confirmButton = findActionByText(confirmPattern, dialog);\n        if (!confirmButton) return {success: false, reason: `出现弹窗但没有识别到确认按钮：${dialogText}`};\n        const confirmed = autoMode || window.confirm(`智联招聘出现二次确认弹窗：\\n\\n${dialogText}\\n\\n是否点击“${clean(confirmButton.innerText)}”？`);\n        if (!confirmed) return {success: false, cancelled: true, reason: '用户取消二次确认'};\n        const beforeText = clean(button?.innerText || button?.textContent);\n        confirmButton.click();\n        const outcome = await waitForContactOutcome(button, beforeText, 15000, dialog);\n        if (outcome.type === 'chat_input') {\n            if (allowApplication) {\n                return {\n                    success: true,\n                    detail: '投递完成并已进入沟通页；智联已发送默认招呼语和平台简历',\n                    mode: 'application_submitted',\n                };\n            }\n            return completeChatGreeting(outcome.element, decision, job, autoMode);\n        }\n        return outcome.type === 'success'\n            ? {success: true, detail: outcome.detail, mode: allowApplication ? 'application_submitted' : 'confirmed_contact'}\n            : {success: false, reason: outcome.detail || '确认后未识别到成功状态'};\n    };\n    const executeZhaopinGreeting = async (job, decision, autoMode = false) => {\n        const actionButton = findZhaopinContactAction();\n        if (!actionButton) return {success: false, safeSkip: true, retrySafe: true, reason: '没有识别到“立即投递”或沟通按钮，本岗位已跳过'};\n        const actionLabel = clean(actionButton.innerText || actionButton.textContent);\n        const isApplication = /投递|申请/.test(actionLabel);\n        const confirmed = autoMode || window.confirm(\n            `即将进行一次真实操作：\\n\\n岗位：${job.title}\\n公司：${job.company}\\n匹配度：${decision.score}\\n按钮：${actionLabel}\\n${isApplication ? '该操作会投递智联在线简历并建立沟通。' : '该操作会建立沟通。'}\\n\\n是否继续？`\n        );\n        if (!confirmed) return {success: false, cancelled: true, reason: '用户取消首次确认'};\n        const confirmedPlan = await requestLocal('/api/execution/plan', 'POST', {\n            platform, job, decision, confirmedByUser: !autoMode,\n        });\n        if (!confirmedPlan.allowExecute) {\n            return {success: false, reason: `后端安全锁未放行：${confirmedPlan.blockedBy || 'unknown'}`};\n        }\n        await logAction({action: 'zhaopin_contact_clicking', decisionId: decision.decisionId, company: job.company, title: job.title, actionLabel});\n        // “立即沟通”可能点击当下就发起沟通。点击前先记录，即使页面回执无法识别也不会重复点击。\n        await rememberLiveAttempt(job, decision, actionLabel);\n        await waitIfPaused();\n        const beforeUrl = location.href;\n        actionButton.click();\n        let outcome = await waitForContactOutcome(actionButton, actionLabel);\n        if (outcome.type === 'chat_input') {\n            if (isApplication) {\n                return {\n                    success: true,\n                    detail: '投递完成并已进入沟通页；智联已发送默认招呼语和平台简历',\n                    mode: 'application_submitted',\n                };\n            }\n            return completeChatGreeting(outcome.element, decision, job, autoMode);\n        }\n        if (outcome.type === 'dialog') return completeConfirmationDialog(outcome.element, actionButton, decision, job, autoMode, isApplication);\n        if (outcome.type === 'success') return {success: true, detail: outcome.detail, mode: isApplication ? 'application_submitted' : 'direct_contact'};\n        if (outcome.type === 'unsupported_popup') {\n            return {success: false, reason: `点击后出现尚未适配的沟通弹层：${outcome.detail || '未识别文字'}`};\n        }\n        const diagnostics = contactDiagnostics(actionButton, beforeUrl);\n        await logAction({\n            action: 'zhaopin_contact_diagnostics',\n            decisionId: decision.decisionId,\n            company: job.company,\n            title: job.title,\n            diagnostics,\n        });\n        const candidateSummary = diagnostics.candidates.map(item => `${item.node}:${item.text}`).join(' | ') || '无';\n        const buttonSummary = diagnostics.buttons.map(item => item.text).join('、') || '无';\n        return {\n            success: false,\n            reason: `${outcome.detail}；URL变化：${diagnostics.urlChanged ? '是' : '否'}；候选组件：${candidateSummary}；候选按钮：${buttonSummary}`,\n        };\n    };\n\n    const find51JobCard = job => {\n        const cards = getCards();\n        const titleIdentity = normalizeIdentity(job.title);\n        const companyIdentity = normalizeIdentity(job.company);\n        const externalId = clean(job.externalId).replace(/\\.html$/i, '');\n        const ranked = cards.map((card, index) => {\n            const cardTitle = firstText(card, definition.title);\n            const cardCompany = normalizeCompany(firstText(card, definition.company));\n            const cardTitleIdentity = normalizeIdentity(cardTitle);\n            const cardCompanyIdentity = normalizeIdentity(cardCompany);\n            const html = String(card.outerHTML || '');\n            let score = 0;\n            if (externalId && /^\\d{6,12}$/.test(externalId) && html.includes(externalId)) score += 20;\n            if (titleIdentity && cardTitleIdentity === titleIdentity) score += 10;\n            else if (titleIdentity && cardTitleIdentity\n                && (titleIdentity.includes(cardTitleIdentity) || cardTitleIdentity.includes(titleIdentity))) score += 5;\n            if (companyIdentity && cardCompanyIdentity === companyIdentity) score += 6;\n            else if (companyIdentity && cardCompanyIdentity\n                && (companyIdentity.includes(cardCompanyIdentity) || cardCompanyIdentity.includes(companyIdentity))) score += 3;\n            if (Number(job.listIndex) === index) score += 1;\n            return {card, score, cardTitle};\n        }).sort((left, right) => right.score - left.score);\n        return ranked[0]?.score >= 10 ? ranked[0].card : null;\n    };\n    const find51JobApplyButton = card => Array.from(card?.querySelectorAll?.('button,a,[role=\"button\"]') || [])\n        .find(element => visible(element) && /^(投递|立即投递|投递简历|申请职位|立即申请)$/.test(clean(element.innerText || element.textContent))) || null;\n    const find51JobAppliedText = card => Array.from(card?.querySelectorAll?.('button,a,[role=\"button\"],span') || [])\n        .map(element => clean(element.innerText || element.textContent))\n        .find(text => /^(已投递|已申请|已投简历)$/.test(text)) || '';\n    const job51SuccessText = card => {\n        const applied = find51JobAppliedText(card);\n        if (applied) return applied;\n        return visibleElements([\n            '.el-message', '.el-notification', '.el-message-box', '.el-dialog',\n            '[class*=\"toast\"]', '[class*=\"message\"]', '[role=\"alert\"]',\n        ]).map(element => clean(element.innerText || element.textContent))\n            .find(text => /投递成功|申请成功|简历投递成功|已成功投递|已投递/.test(text)) || '';\n    };\n    const find51JobDialog = () => visibleElements([\n        '.el-dialog', '.el-message-box', '[role=\"dialog\"]', '[class*=\"dialog\"]', '[class*=\"modal\"]',\n    ]).find(element => /投递|申请|简历|登录|凭证/.test(clean(element.innerText || element.textContent))) || null;\n    const waitFor51JobApplicationOutcome = async (card, ignoredDialog = null, timeoutMs = 15000) => {\n        const deadline = Date.now() + timeoutMs;\n        while (Date.now() < deadline) {\n            const successText = job51SuccessText(card);\n            if (successText) return {type: 'success', detail: successText};\n            const dialog = find51JobDialog();\n            if (dialog && dialog !== ignoredDialog && !ignoredDialog?.contains?.(dialog)) {\n                return {type: 'dialog', element: dialog};\n            }\n            await sleep(300);\n        }\n        return {type: 'unknown', detail: '点击投递后未识别到“已申请”、成功提示或确认弹窗'};\n    };\n    const complete51JobApplicationDialog = async (dialog, card, autoMode, job = null, decision = null) => {\n        const dialogText = clean(dialog.innerText || dialog.textContent).slice(0, 800);\n        if (/凭证失效|登录(?:已)?失效|登录过期|请重新登录/.test(dialogText)) {\n            return {success: false, authExpired: true, retrySafe: true, reason: `前程无忧登录状态已失效：${dialogText}`};\n        }\n        // 前程无忧主站会把部分校招职位转到应届生求职平台。这里没有完成主站投递，\n        // 不能记录成普通失败，也不能占用七天去重；下一次可在正确的平台继续处理。\n        if (/应届生|校园招聘|校招|网申|前往应届生|跳转应届生/.test(dialogText)) {\n            const forwardButton = findActionByText(/^(立即前往|前往|去应届生平台|继续申请)$/, dialog);\n            if (autoMode && forwardButton) {\n                await gmSet(CAMPUS_REQUEST_KEY, {\n                    job: job || {},\n                    decision: decision || {},\n                    createdAt: Date.now(),\n                });\n                forwardButton.click();\n            }\n            return {\n                success: false,\n                retrySafe: true,\n                campusRedirect: true,\n                handedOff: Boolean(autoMode && forwardButton),\n                reason: `检测到应届生/校园网申流程，${autoMode && forwardButton ? '已打开前往链接，' : ''}主站未完成投递：${dialogText}`,\n            };\n        }\n        if (/投递成功|申请成功|已成功投递|已投递/.test(dialogText)) {\n            return {success: true, detail: dialogText, mode: 'application_submitted'};\n        }\n        if (/上传|添加附件|选择本地文件/.test(dialogText)) {\n            return {success: false, reason: `投递弹窗要求上传本地文件，脚本不会自动选择文件：${dialogText}`};\n        }\n        if (!/投递|申请|简历/.test(dialogText)) {\n            return {success: false, reason: `弹窗用途不明确，已停止：${dialogText}`};\n        }\n        const confirmButton = findActionByText(/^(确认|确定|立即投递|确认投递|投递|申请|立即申请|使用该简历投递|继续投递|继续)$/, dialog);\n        if (!confirmButton) return {success: false, reason: `出现投递弹窗但没有识别到确认按钮：${dialogText}`};\n        if (!autoMode && !window.confirm(`前程无忧即将确认投递：\\n\\n${dialogText}\\n\\n是否点击“${clean(confirmButton.innerText)}”？`)) {\n            return {success: false, cancelled: true, retrySafe: true, reason: '用户取消确认投递'};\n        }\n        confirmButton.click();\n        const outcome = await waitFor51JobApplicationOutcome(card, dialog, 15000);\n        return outcome.type === 'success'\n            ? {success: true, detail: outcome.detail, mode: 'application_submitted'}\n            : {success: false, reason: outcome.detail || '确认后未识别到投递成功状态'};\n    };\n    const run51JobApplicationWorker = async () => {\n        if (platform !== 'job51') return false;\n        const request = await gmGet(APPLICATION_REQUEST_KEY);\n        if (!detailMatchesRequest(request)) return false;\n        await waitForDetail();\n        const root = document.body || document.documentElement;\n        let result;\n        const alreadyApplied = find51JobAppliedText(root);\n        if (alreadyApplied) {\n            result = {\n                success: false,\n                safeSkip: true,\n                alreadyApplied: true,\n                reason: `详情页显示“${alreadyApplied}”，无需重复投递`,\n                mode: 'application_already_done',\n            };\n        } else {\n            const button = findActionByText(/^(投递|立即投递|投递简历|申请职位|立即申请)$/, root);\n            if (!button) {\n                result = {success: false, safeSkip: true, retrySafe: true, reason: '详情页没有找到可用的“投递”按钮'};\n            } else {\n                button.scrollIntoView({block: 'center'});\n                button.click();\n                const outcome = await waitFor51JobApplicationOutcome(root);\n                if (outcome.type === 'dialog') {\n                    result = await complete51JobApplicationDialog(outcome.element, root, true, request, request);\n                } else if (outcome.type === 'success') {\n                    result = {success: true, detail: outcome.detail, mode: 'application_submitted'};\n                } else {\n                    result = {success: false, reason: outcome.detail || '详情页点击后未识别到投递结果'};\n                }\n            }\n        }\n        await gmSet(APPLICATION_RESPONSE_KEY, {\n            requestId: request.id,\n            ...result,\n            completedAt: new Date().toISOString(),\n        });\n        await sleep(300);\n        window.close();\n        return true;\n    };\n    const execute51JobApplicationInDetailTab = async job => {\n        const request = {\n            id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,\n            platform,\n            externalId: job.externalId,\n            url: job.url,\n            title: job.title,\n            company: job.company,\n            createdAt: Date.now(),\n        };\n        await gmDelete(APPLICATION_RESPONSE_KEY);\n        await gmSet(APPLICATION_REQUEST_KEY, request);\n        const applicationTab = GM_openInTab(job.url, {active: false, insert: true, setParent: true});\n        const started = Date.now();\n        try {\n            while (Date.now() - started < 35000) {\n                await waitIfPaused();\n                const response = await gmGet(APPLICATION_RESPONSE_KEY);\n                if (response?.requestId === request.id) return response;\n                await sleep(400);\n            }\n            return {success: false, reason: '岗位详情页投递执行超时，未确认是否成功'};\n        } finally {\n            if (applicationTab?.close) applicationTab.close();\n            await gmDelete(APPLICATION_REQUEST_KEY);\n            await gmDelete(APPLICATION_RESPONSE_KEY);\n        }\n    };\n    const execute51JobApplication = async (job, decision, autoMode = false, sourceCard = null) => {\n        if (job.externalCampusUrl) {\n            return {\n                success: false,\n                safeSkip: true,\n                retrySafe: true,\n                reason: '该岗位详情属于校招/应届生子平台，本次只评分不自动跳转或投递',\n            };\n        }\n        const card = sourceCard || find51JobCard(job);\n        if (card) {\n            card.scrollIntoView({block: 'center'});\n            await sleep(180);\n            const alreadyApplied = find51JobAppliedText(card);\n            if (alreadyApplied) {\n                return {success: false, safeSkip: true, alreadyApplied: true, reason: `页面显示“${alreadyApplied}”，无需重复投递`, mode: 'application_already_done'};\n            }\n        }\n        const button = card ? find51JobApplyButton(card) : null;\n        if (!button && !job.url) return {success: false, safeSkip: true, retrySafe: true, reason: '没有定位到岗位卡片，也没有可用的岗位详情地址'};\n        const actionLabel = button ? clean(button.innerText || button.textContent) : '详情页投递';\n        if (!autoMode && !window.confirm(\n            `即将进行一次前程无忧真实投递：\\n\\n岗位：${job.title}\\n公司：${job.company}\\n匹配度：${decision.score}\\n按钮：${actionLabel}\\n\\n是否继续？`\n        )) return {success: false, cancelled: true, retrySafe: true, reason: '用户取消投递'};\n        const confirmedPlan = await requestLocal('/api/execution/plan', 'POST', {\n            platform, job, decision, confirmedByUser: !autoMode,\n        });\n        if (!confirmedPlan.allowExecute) {\n            return {success: false, retrySafe: true, reason: `后端安全锁未放行：${confirmedPlan.blockedBy || 'unknown'}`};\n        }\n        await logAction({\n            action: 'job51_application_clicking', decisionId: decision.decisionId,\n            company: job.company, title: job.title, externalId: job.externalId, actionLabel,\n        });\n        await rememberLiveAttempt(job, decision, actionLabel);\n        await waitIfPaused();\n        if (!button) {\n            await addLog(`当前列表没有对应卡片，改从岗位详情页执行投递：[${job.company}] ${job.title}`);\n            return execute51JobApplicationInDetailTab(job);\n        }\n        button.click();\n        const outcome = await waitFor51JobApplicationOutcome(card);\n        if (outcome.type === 'dialog') return complete51JobApplicationDialog(outcome.element, card, autoMode, job, decision);\n        if (outcome.type === 'success') {\n            return {success: true, detail: outcome.detail, mode: 'application_submitted'};\n        }\n        return {success: false, reason: outcome.detail};\n    };\n    const runCampusApplicationWorker = async () => {\n        if (platform !== 'job51_campus') return false;\n        const request = await gmGet(CAMPUS_REQUEST_KEY);\n        if (!request?.createdAt || Date.now() - Number(request.createdAt) > 10 * 60 * 1000) return false;\n        const job = request.job || {};\n        const decision = request.decision || {};\n        const text = clean(document.body?.innerText || '').slice(0, 1200);\n        await sleep(1200);\n        let result;\n        if (/登录|注册|验证码|安全验证/.test(text) && !findActionByText(/^(立即投递|立即申请|投递简历|申请职位|申请)$/)) {\n            result = {success: false, manualRequired: true, reason: `校招平台需要登录或验证：${text.slice(0, 240)}`};\n        } else {\n            const already = Array.from(document.querySelectorAll('button,a,[role=\"button\"],span'))\n                .map(element => clean(element.innerText || element.textContent))\n                .find(value => /^(已投递|已申请|已报名)$/.test(value));\n            if (already) {\n                result = {success: false, alreadyApplied: true, safeSkip: true, reason: `校招页面显示“${already}”`};\n            } else {\n                const apply = findActionByText(/^(立即投递|立即申请|投递简历|申请职位|申请)$/);\n                if (!apply) {\n                    result = {success: false, manualRequired: true, reason: '校招页面未识别到明确的“立即投递/立即申请”按钮，已停止'};\n                } else {\n                    apply.click();\n                    await sleep(900);\n                    const dialog = find51JobDialog();\n                    if (dialog) {\n                        const dialogText = clean(dialog.innerText || dialog.textContent).slice(0, 800);\n                        if (/登录|注册|验证码|安全验证|填写|上传|选择简历/.test(dialogText)) {\n                            result = {success: false, manualRequired: true, reason: `校招投递需要人工确认：${dialogText}`};\n                        } else {\n                            const confirm = findActionByText(/^(确认|确定|立即投递|立即申请|继续|提交)$/, dialog);\n                            if (confirm) confirm.click();\n                            await sleep(1200);\n                            result = /投递成功|申请成功|报名成功|已投递|已申请/.test(clean(document.body?.innerText || ''))\n                                ? {success: true, mode: 'campus_application_submitted', detail: '应届生平台已显示投递成功'}\n                                : {success: false, manualRequired: true, reason: '校招确认后未识别到成功状态'};\n                        }\n                    } else {\n                        await sleep(1200);\n                        result = /投递成功|申请成功|报名成功|已投递|已申请/.test(clean(document.body?.innerText || ''))\n                            ? {success: true, mode: 'campus_application_submitted', detail: '应届生平台已显示投递成功'}\n                            : {success: false, manualRequired: true, reason: '点击校招投递后未识别到成功状态'};\n                    }\n                }\n            }\n        }\n        await logAction({\n            action: result.success ? 'job51_campus_application_sent'\n                : result.alreadyApplied ? 'job51_campus_already_applied'\n                    : result.manualRequired ? 'job51_campus_manual_required' : 'job51_campus_application_failed',\n            decisionId: decision.decisionId,\n            company: job.company || null,\n            title: job.title || null,\n            score: decision.score,\n            reason: result.reason || null,\n            detail: result.detail || null,\n        });\n        await gmDelete(CAMPUS_REQUEST_KEY);\n        return true;\n    };\n\n    const finishRun = async (state, message, config) => {\n        const done = {...state, active: false, paused: false, phase: 'done', finishedAt: Date.now()};\n        await saveState(done);\n        setRunButton(done);\n        await addLog(message);\n        await addLog(config?.executionMode === 'test'\n            ? '发送安全锁：未发送任何消息或简历'\n            : Number(state.liveSent || 0) > 0\n                ? `本次已自动${platform === 'job51' ? '投递' : '沟通'} ${state.liveSent} 个岗位`\n                : `本次正式扫描未执行真实${platform === 'job51' ? '投递' : '沟通'}`);\n    };\n    const recordLiveAttemptResult = async result => {\n        if (result.retrySafe) {\n            await forgetLiveAttempt({company: result.company, title: result.title});\n        }\n        const isJob51 = platform === 'job51';\n        const action = isJob51\n            ? result.campusRedirect ? 'job51_campus_redirect_skipped'\n                : result.alreadyApplied ? 'job51_already_applied'\n                : result.success ? 'job51_application_sent'\n                : result.retrySafe ? 'job51_application_not_sent'\n                    : result.cancelled ? 'job51_application_cancelled' : 'job51_application_failed'\n            : result.success\n                ? /^application_/.test(result.mode || '') ? 'zhaopin_application_sent' : 'zhaopin_greeting_sent'\n                : result.retrySafe ? 'zhaopin_contact_not_sent'\n                    : result.cancelled ? 'zhaopin_greeting_cancelled' : 'zhaopin_greeting_failed';\n        await logAction({\n            action,\n            decisionId: result.decisionId,\n            company: result.company,\n            title: result.title,\n            score: result.score,\n            detail: result.detail || null,\n            reason: result.reason || null,\n            mode: result.mode || null,\n        });\n    };\n    const finishLiveAttempt = async (state, result) => {\n        await recordLiveAttemptResult(result);\n        const stopped = {\n            ...state,\n            active: false,\n            paused: false,\n            phase: result.success ? 'live_action_done' : result.authExpired ? 'login_required' : 'live_action_stopped',\n            finishedAt: Date.now(),\n        };\n        await saveState(stopped);\n        setRunButton(stopped);\n        if (result.success) {\n            await addLog(`${/^application_/.test(result.mode || '') ? '在线简历已投递' : '真实沟通已执行'}：${result.detail || '页面已显示成功状态'}`);\n        } else if (result.authExpired) {\n            await addLog(`${definition.name}登录已失效：本次确认未发送，请重新登录后再开始`);\n        } else if (result.cancelled) {\n            await addLog(`本次真实操作已取消：${result.reason}`);\n        } else if (result.campusRedirect) {\n            await addLog(`检测到校招网申：主站未完成投递，请在应届生平台手动申请；本次未占用七天去重`);\n        } else {\n            await addLog(`本次真实操作未完成：${result.reason}`);\n        }\n        await addLog('单岗位安全限制：程序已自动停止，不会继续处理其他岗位');\n    };\n    const verify51JobSearchPage = state => {\n        if (platform !== 'job51') return;\n        const pageUrl = new URL(location.href);\n        const pageKeyword = clean(pageUrl.searchParams.get('keyword'));\n        const expectedKeyword = clean(state.currentKeyword);\n        const correctPath = pageUrl.hostname === 'we.51job.com' && pageUrl.pathname === '/pc/search';\n        const correctKeyword = normalizeIdentity(pageKeyword) === normalizeIdentity(expectedKeyword);\n        if (!correctPath || !correctKeyword) {\n            throw new Error(\n                `当前页面未进入目标搜索结果页（地址：${pageUrl.hostname}${pageUrl.pathname || '/'}，`\n                + `页面关键词：${pageKeyword || '无'}，目标关键词：${expectedKeyword || '无'}），`\n                + '已停止以避免扫描首页或上一轮推荐岗位',\n            );\n        }\n    };\n    const processCurrentKeyword = async (config, state, keywords, maxJobs) => {\n        // 搜索可能打开/切换页面；先检查任务所有权，避免旧页面和新页面各输出一次倒计时。\n        state = await waitIfPaused();\n        verify51JobSearchPage(state);\n        if (platform === 'job51') await addLog('已确认目标搜索结果页与本轮关键词一致');\n        const waitLeft = Math.max(0, MANUAL_FILTER_WAIT_MS - (Date.now() - Number(state.searchStartedAt || 0)));\n        if (waitLeft > 0) {\n            await addLog(`请在 ${(waitLeft / 1000).toFixed(0)} 秒内手动选择地区、薪资等筛选条件`);\n            const deadline = Date.now() + waitLeft;\n            while (Date.now() < deadline) {\n                await waitIfPaused();\n                await sleep(Math.min(400, deadline - Date.now()));\n            }\n        }\n        await addLog(`开始按当前筛选条件扫描岗位（关键词：${state.currentKeyword}）`);\n        const diagnostics = collectListDiagnostics();\n        await addLog(platform === 'zhaopin'\n            ? `列表诊断：传统职位链接 ${diagnostics.visibleJobLinkCount} 个；新版岗位主要使用无链接卡片`\n            : `列表诊断：可见职位链接 ${diagnostics.visibleJobLinkCount} 个`);\n        await logAction({action: 'platform_dom_diagnostics', diagnostics});\n        const structureDiagnostics = collectStructureDiagnostics();\n        await logAction({action: 'platform_structure_diagnostics', diagnostics: structureDiagnostics});\n        await addLog(`结构诊断已记录：重复候选结构 ${structureDiagnostics.repeatedStructures.length} 组，相关资源 ${structureDiagnostics.resourcePaths.length} 条`);\n        let apiJobs = [];\n        if (platform === 'job51') {\n            try {\n                apiJobs = await fetch51JobSearchApi(state.currentKeyword, maxJobs, Number(state.pageAdvanceCount || 0) + 1);\n                if (apiJobs.length) {\n                    await addLog(`前程无忧搜索接口已返回 ${apiJobs.length} 个岗位，用于补充页面卡片的岗位 ID 和完整 JD`);\n                    await logAction({\n                        action: 'job51_search_api_succeeded',\n                        keyword: state.currentKeyword,\n                        count: apiJobs.length,\n                        fullDetailCount: apiJobs.filter(job => job.detailSource === 'search_api').length,\n                    });\n                }\n            } catch (error) {\n                await addLog(`前程无忧搜索接口暂不可用，自动回退页面卡片：${error.message}`);\n                await logAction({action: 'job51_search_api_failed', keyword: state.currentKeyword, reason: error.message});\n            }\n        }\n        // 前程无忧真实投递必须以当前页面的 DOM 卡片为准；搜索接口只补充完整 JD。\n        // 这样评分通过后可以直接点击同一张卡片的投递按钮，不依赖接口结果顺序。\n        const cards = await loadCards(Math.min(maxJobs, 100));\n        if (!apiJobs.length && !cards.length) {\n            await addLog(`页面诊断：${pageDiagnostics()}`);\n            throw new Error('没有识别到岗位列表；请确认已经登录，且当前页面确实显示了岗位卡片');\n        }\n        if (cards.length) {\n            await addLog(platform === 'zhaopin' && Number(state.keywordIndex || 0) > 0\n                ? `岗位列表已识别 ${cards.length} 条（可能包含前轮保留卡片，处理时自动去重）`\n                : `岗位列表已识别 ${cards.length} 条`);\n        }\n        const sources = cards.length\n            ? cards.map((card, index) => ({card, cardJob: null, index}))\n            : apiJobs.map(cardJob => ({card: null, cardJob}));\n        const roundLimit = maxJobs;\n        let current = await readState();\n        const keywordSeenKey = String(Number(current.keywordIndex || 0));\n        const seenByKeyword = current.seenByKeyword && typeof current.seenByKeyword === 'object'\n            ? current.seenByKeyword\n            : {};\n        // 每个搜索词单独去重，保证“每词查看 10 个”确实能分别达到 10 个。\n        // 真正发送时仍由七天去重和真实点击记录阻止跨关键词重复联系。\n        const seen = new Set(Array.isArray(seenByKeyword[keywordSeenKey]) ? seenByKeyword[keywordSeenKey] : []);\n        const withCurrentKeywordSeen = value => ({\n            ...value,\n            seenByKeyword: {\n                ...(value.seenByKeyword || {}),\n                [keywordSeenKey]: Array.from(seen).slice(-1000),\n            },\n        });\n        let roundProcessed = 0;\n        for (const source of sources) {\n            current = await waitIfPaused();\n            if (keywordRemaining(current, maxJobs) <= 0 || roundProcessed >= roundLimit) break;\n            const card = source.card;\n            let cardJob = source.cardJob || await extractCard(card, source.index);\n            if (platform === 'job51' && card && apiJobs.length) {\n                const apiMatch = match51Job(cardJob, apiJobs);\n                if (apiMatch) {\n                    cardJob = {\n                        ...cardJob,\n                        externalId: apiMatch.externalId || cardJob.externalId,\n                        url: apiMatch.url || cardJob.url,\n                        company: cardJob.company || apiMatch.company,\n                        salary: cardJob.salary || apiMatch.salary,\n                        detail: apiMatch.detail || cardJob.detail,\n                        detailSource: apiMatch.detailSource || cardJob.detailSource,\n                        detailLength: apiMatch.detailLength || clean(cardJob.detail).length,\n                    };\n                }\n            }\n            const key = platform === 'job51' && /^\\d+$/.test(cardJob.externalId)\n                ? cardJob.externalId : cardJob.url || `${cardJob.title}|${cardJob.company}`;\n            if (!cardJob.title || seen.has(key)) continue;\n            seen.add(key);\n            await addLog(`| 当前搜索词: ${maxJobs - keywordRemaining(current, maxJobs) + 1}/${maxJobs} | 正在获取职位详情 |`);\n            if (platform === 'job51') {\n                await addLog(cardJob.externalCampusUrl\n                    ? '检测到校招/应届生子平台链接，未打开外部详情页'\n                    : cardJob.detailSource === 'search_api'\n                    ? '已从前程无忧搜索接口读取岗位 ID 和完整 JD'\n                    : cardJob.detailSource === 'search_api_summary'\n                        ? '已从搜索接口读取岗位 ID，正在补充完整 JD'\n                        : cardJob.url\n                            ? '已捕获前程无忧真实岗位地址，正在读取完整 JD'\n                            : '未找到与当前卡片对应的接口详情或详情地址');\n            }\n            const job = cardJob.detailSource === 'search_api'\n                ? cardJob\n                : await fetchDetail(cardJob, card);\n            if (platform === 'job51' && cardJob.url && !['detail_page', 'search_api'].includes(job.detailSource)) {\n                await addLog(`岗位 [${cardJob.title}] 详情补充未完成`);\n            }\n            await addLog(job.company ? `已识别公司：[${job.company}]` : `岗位 [${job.title}] 未识别到公司名称`);\n            const insufficient = platform === 'job51' && !hasFull51JobDetail(job);\n            if (insufficient || job.detailSource === 'job_card_inline_timeout') {\n                await addLog(insufficient ? `岗位 [${job.title}] 信息不足，未评分、未投递` : `岗位 [${job.title}] 右侧详情加载超时，本次只记录失败，不使用卡片摘要评分`);\n                await logAction({\n                    action: insufficient ? 'job51_insufficient_detail' : 'platform_job_detail_failed',\n                    company: job.company || null,\n                    title: job.title,\n                    salary: job.salary,\n                    externalId: job.externalId,\n                    reason: insufficient ? job.detailSource : 'inline_detail_timeout',\n                    observedTitle: job.observedTitle || null,\n                    observedCompany: job.observedCompany || null,\n                    observedDetailLength: job.observedDetailLength || 0,\n                    cardStructure: job.cardStructure || [],\n                });\n                roundProcessed += 1;\n                current = withCurrentKeywordSeen(recordKeywordView(current));\n                await saveState(current);\n                continue;\n            }\n            await waitIfPaused();\n            const decision = await requestLocal('/get-job-score', 'POST', job);\n            const plan = await requestLocal('/api/execution/plan', 'POST', {platform, job, decision});\n            if (config.executionMode === 'test' && plan.allowExecute) {\n                throw new Error('安全锁异常：测试执行器收到 allowExecute=true，已立即停止');\n            }\n            const planned = (plan.plannedActions || []).map(item => item.label || item.type).join('、') || '无';\n            const blockedLabels = {\n                test_mode: '测试模式', adapter_not_live: '平台未开放正式执行',\n                platform_disabled: '平台未启用', screen_only: '只筛选模式',\n                duplicate_contact_attempt: '曾点击过真实沟通',\n                company_missing: '公司未识别', below_threshold: '低于阈值',\n            };\n            const planStatus = config.executionMode === 'test'\n                ? '测试模式，未发送'\n                : plan.allowExecute ? '允许自动发送'\n                : `未执行（${blockedLabels[plan.blockedBy] || plan.blockedBy || '未知原因'}）`;\n            await addLog(`职位 [${job.title}] 匹配度：${decision.score}｜预计动作：${planned}｜${planStatus}`);\n            await logAction({\n                action: config.executionMode === 'test' ? 'platform_test_planned' : 'platform_live_planned',\n                decisionId: decision.decisionId,\n                company: job.company || null,\n                clientCompany: job.clientCompany || null,\n                title: job.title,\n                salary: job.salary,\n                score: decision.score,\n                externalId: job.externalId,\n                url: job.url,\n                detailSource: job.detailSource,\n                detailLength: Number(job.detailLength || clean(job.detail).length),\n                plannedActions: plan.plannedActions,\n                blockedBy: plan.blockedBy,\n            });\n            roundProcessed += 1;\n            current = withCurrentKeywordSeen(recordKeywordView(current));\n            await saveState(current);\n            if (\n                config.executionMode === 'live'\n                && ['zhaopin', 'job51', 'job51_campus'].includes(platform)\n                && plan.allowExecute\n            ) {\n                const locallyAttempted = await hasLiveAttempt(job);\n                if (locallyAttempted && plan.contactRetrySafe) {\n                    await forgetLiveAttempt(job);\n                    await addLog(`岗位 [${job.title}] 上次因登录失效确认未发送，已允许重试`);\n                } else if (locallyAttempted) {\n                    await addLog(platform === 'job51'\n                        ? `岗位 [${job.title}] 曾点击过真实投递按钮，为避免重复投递已跳过`\n                        : `岗位 [${job.title}] 曾点击过真实沟通按钮，为避免重复联系已跳过`);\n                    await logAction({\n                        action: platform === 'job51' ? 'job51_duplicate_attempt_blocked' : 'zhaopin_duplicate_attempt_blocked',\n                        decisionId: decision.decisionId,\n                        company: job.company,\n                        title: job.title,\n                    });\n                    continue;\n                }\n                await waitIfPaused();\n                const autoMode = config.deliveryMode === 'auto';\n                const result = ['job51', 'job51_campus'].includes(platform)\n                    ? await execute51JobApplication(job, decision, autoMode, card)\n                    : await executeZhaopinGreeting(job, decision, autoMode);\n                const completeResult = {\n                    ...result,\n                    decisionId: decision.decisionId,\n                    company: job.company,\n                    title: job.title,\n                    score: decision.score,\n                };\n                if (autoMode && result.success) {\n                    await recordLiveAttemptResult(completeResult);\n                    current = {...current, liveSent: Number(current.liveSent || 0) + 1};\n                    await saveState(current);\n                    await addLog(`${/^application_/.test(result.mode || '') ? '自动投递成功' : '自动沟通成功'}：[${job.company}] ${job.title}｜${result.detail || '已完成真实操作'}`);\n                    const nextDelay = 3500 + Math.floor(Math.random() * 3000);\n                    await addLog(`将在 ${(nextDelay / 1000).toFixed(1)} 秒后继续，避免连续快速操作`);\n                    await sleep(nextDelay);\n                    continue;\n                }\n                if (autoMode && result.safeSkip) {\n                    await recordLiveAttemptResult(completeResult);\n                    await addLog(`已安全跳过：[${job.company}] ${job.title}｜${result.reason}`);\n                    continue;\n                }\n                await finishLiveAttempt(current, completeResult);\n                return;\n            }\n        }\n        current = await waitIfPaused();\n        if (keywordRemaining(current, maxJobs) > 0 && await advanceResultsPage(current)) return;\n        if (!roundProcessed && !Number(current.pageAdvanceCount || 0)) {\n            await addLog(`页面诊断：${pageDiagnostics()}`);\n            throw new Error('找到了疑似列表元素，但没有提取到有效岗位名称和链接');\n        }\n        const nextIndex = Number(current.keywordIndex || 0) + 1;\n        if (nextIndex >= keywords.length) {\n            await finishRun(current, `全部关键词${config.executionMode === 'test' ? '测试' : '正式扫描'}完成：已检查 ${current.totalProcessed || 0} 个岗位`, config);\n            return;\n        }\n        const next = {...current, phase: 'search', keywordIndex: nextIndex, pageAdvanceCount: 0};\n        await saveState(next);\n        await divider();\n        await addLog('当前关键词处理完成，准备切换下一个关键词');\n        await sleep(1200);\n        // 等当前一轮释放运行锁后，再进入下一关键词。\n        setTimeout(() => runEngine(), 0);\n    };\n\n    const runEngine = async () => {\n        if (running) return;\n        running = true;\n        try {\n            let state = await readState();\n            if (!state.active || state.paused) return;\n            const config = await requestLocal('/client-config');\n            await syncLiveAttemptReset();\n            if (!['test', 'live'].includes(config.executionMode)) throw new Error('控制台运行模式无效');\n            if (config.executionMode === 'live' && !['zhaopin', 'job51', 'job51_campus'].includes(platform)) {\n                throw new Error('当前平台尚未开放真实操作，请切换回“测试模式”');\n            }\n            const configuredPlatform = platform === 'job51_campus' ? 'job51' : platform;\n            if (config.executionMode === 'live' && !config.platforms?.[configuredPlatform]?.enabled) {\n                throw new Error(`本地控制台尚未启用${definition.name}，请先打开平台开关`);\n            }\n            if (!state.modeAnnounced) {\n                await addLog(config.executionMode === 'test'\n                    ? '运行模式：只测试，不发送'\n                    : ['job51', 'job51_campus'].includes(platform)\n                        ? config.deliveryMode === 'auto'\n                            ? '运行模式：前程无忧正式模式｜达到阈值后投递平台简历｜七天去重｜不上传附件'\n                            : '运行模式：前程无忧正式模式｜筛选不发送'\n                        : config.deliveryMode === 'auto'\n                            ? '运行模式：智联正式模式｜达到阈值后投递在线简历并建立沟通｜去重｜不上传附件'\n                            : '运行模式：智联正式模式｜筛选不发送');\n                state = {...state, modeAnnounced: true};\n                await saveState(state);\n            }\n            const configuredKeywords = Array.isArray(config.tags) ? config.tags.map(clean).filter(Boolean) : [];\n            const keywordMap = new Map();\n            for (const keyword of configuredKeywords) {\n                const identity = normalizeIdentity(keyword);\n                if (identity && !keywordMap.has(identity)) keywordMap.set(identity, keyword);\n            }\n            const keywords = Array.from(keywordMap.values());\n            if (!keywords.length) throw new Error('控制台没有配置搜索关键词');\n            if (!state.keywordsAnnounced) {\n                const mergedCount = configuredKeywords.length - keywords.length;\n                await addLog(`本次共 ${keywords.length} 轮有效搜索词${mergedCount ? `（已合并 ${mergedCount} 个仅空格或标点不同的重复词）` : ''}`);\n                state = {...state, keywordsAnnounced: true};\n                await saveState(state);\n            }\n            const configuredMax = Number(config.frontend?.maxJobsPerKeyword || 0);\n            const maxJobs = configuredMax > 0 ? configuredMax : DEFAULT_MAX_JOBS_PER_KEYWORD;\n            if (state.phase === 'search') {\n                const keyword = keywords[Math.min(Number(state.keywordIndex || 0), keywords.length - 1)];\n                await divider();\n                await addLog(`开始第 ${Number(state.keywordIndex || 0) + 1} 轮`);\n                state = await applySearch(keyword, state);\n            }\n            if (state.phase === 'collect') {\n                await processCurrentKeyword(config, state, keywords, maxJobs);\n            }\n        } catch (error) {\n            if (!['运行已停止', '运行已由新页面接管'].includes(error.message)) {\n                await addLog(`运行停止：${error.message}`);\n                await logAction({action: 'platform_test_failed', reason: error.message, url: location.href});\n            }\n            if (error.message === '运行已由新页面接管') return;\n            const state = await readState();\n            const stopped = {...state, active: false, paused: false, phase: 'failed', reason: error.message};\n            await saveState(stopped);\n            setRunButton(stopped);\n        } finally {\n            running = false;\n        }\n    };\n\n    const handleRunClick = async () => {\n        let state = await readState();\n        if (state.active && !state.paused) {\n            state = {...state, paused: true};\n            await gmSet(RUN_STATE_KEY + ':pause:' + platform, {startedAt: state.startedAt, paused: true});\n            setRunButton(state);\n            await addLog('暂停中...');\n            return;\n        }\n        if (state.active && state.paused) {\n            state = {...state, paused: false};\n            await gmSet(RUN_STATE_KEY + ':pause:' + platform, {startedAt: state.startedAt, paused: false});\n            setRunButton(state);\n            await addLog('继续运行');\n            await runEngine();\n            return;\n        }\n        state = {\n            active: true,\n            paused: false,\n            platform,\n            phase: 'search',\n            keywordIndex: 0,\n            totalProcessed: 0,\n            keywordProcessed: {},\n            pageAdvanceCount: 0,\n            liveSent: 0,\n            seenByKeyword: {},\n            ownerId: INSTANCE_ID,\n            startedAt: Date.now(),\n            modeAnnounced: false,\n            keywordsAnnounced: false,\n        };\n        await saveState(state);\n        setRunButton(state);\n        await addLog('--程序启动--');\n        await addLog(`平台：${definition.name}｜脚本版本：${SCRIPT_VERSION}｜${authState()}｜正在读取控制台运行模式`);\n        await runEngine();\n    };\n\n    (async () => {\n        if (await runCampusApplicationWorker()) return;\n        if (await run51JobApplicationWorker()) return;\n        if (await runDetailWorker()) return;\n        ui = createPanel();\n        renderLogs(await gmGet(LOG_KEY, []));\n        ui.clearBtn.addEventListener('click', clearLogs);\n        ui.runBtn.addEventListener('click', handleRunClick);\n        let state = await readState();\n        // 前程无忧提交搜索时可能整页刷新。只要刷新发生在脚本刚提交搜索后的短窗口内，\n        // 就视为正常任务跳转并续跑；其他 reload 才视为用户手动刷新。\n        const currentUrlKeyword = clean(new URL(location.href).searchParams.get('keyword'));\n        const expected51JobNavigation = platform === 'job51'\n            && state.active\n            && state.phase === 'collect'\n            && state.pendingNavigation\n            && normalizeIdentity(currentUrlKeyword) === normalizeIdentity(state.currentKeyword);\n        const recentScriptSearch = state.active\n            && state.phase === 'collect'\n            && Date.now() - Number(state.searchStartedAt || 0) < 20000;\n        if (state.active && navigationType() === 'reload' && !recentScriptSearch && !expected51JobNavigation) {\n            state = {...state, active: false, paused: false, phase: 'refreshed', ownerId: INSTANCE_ID};\n            await saveState(state);\n            await addLog('检测到手动刷新，已结束旧任务；点击“开始”可重新运行');\n        }\n        if (expected51JobNavigation) {\n            state = {...state, pendingNavigation: false, navigationTarget: ''};\n            await saveState(state);\n        }\n        const ownedState = state.active ? await claimState(state) : state;\n        setRunButton(ownedState);\n        if (ownedState.active && !ownedState.paused) {\n            await addLog('页面已加载，继续当前任务');\n            await runEngine();\n        } else if (!ownedState.active && !(await gmGet(LOG_KEY, [])).length) {\n            await addLog(`${definition.name}：等待开始，运行模式以本地控制台设置为准`);\n        }\n    })();\n})();\n");
+    } catch (error) {
+        const panel = document.createElement('div');
+        panel.textContent = `goodJobs 统一脚本执行失败：${error?.message || error}`;
+        panel.style.cssText = 'position:fixed;left:16px;bottom:16px;z-index:2147483647;padding:12px 16px;border-radius:8px;background:#7f1d1d;color:#fff;font:14px sans-serif';
+        (document.body || document.documentElement).appendChild(panel);
+    }
 })();

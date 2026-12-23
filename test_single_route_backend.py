@@ -1,9 +1,7 @@
 import asyncio
 import base64
 import json
-import sys
 import tempfile
-import types
 import unittest
 from datetime import datetime
 from unittest import mock
@@ -11,8 +9,6 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent
-USER_CONFIG_PATH = ROOT / 'user_config.json'
-ORIGINAL_USER_CONFIG = USER_CONFIG_PATH.read_text(encoding='utf-8') if USER_CONFIG_PATH.exists() else None
 TEST_USER_CONFIG = {
     'resume_name': 'resume.md',
     'think_model': 'qwen3:0.6b',
@@ -98,110 +94,31 @@ TEST_USER_CONFIG = {
 }
 
 
-def install_fastapi_stub():
-    if 'fastapi' in sys.modules:
-        return
-
-    fastapi_stub = types.ModuleType('fastapi')
-
-    class FastAPI:
-        def get(self, *args, **kwargs):
-            def decorator(fn):
-                return fn
-            return decorator
-
-        def post(self, *args, **kwargs):
-            def decorator(fn):
-                return fn
-            return decorator
-
-        def put(self, *args, **kwargs):
-            def decorator(fn):
-                return fn
-            return decorator
-
-        def delete(self, *args, **kwargs):
-            def decorator(fn):
-                return fn
-            return decorator
-
-    class HTTPException(Exception):
-        pass
-
-    def Body(*args, **kwargs):
-        return ...
-
-    fastapi_stub.FastAPI = FastAPI
-    fastapi_stub.Body = Body
-    fastapi_stub.HTTPException = HTTPException
-    sys.modules['fastapi'] = fastapi_stub
-
-
-def install_starlette_stub():
-    if 'starlette.responses' in sys.modules:
-        return
-
-    starlette_stub = types.ModuleType('starlette')
-    responses_stub = types.ModuleType('starlette.responses')
-
-    class Response:
-        def __init__(self, content=b'', status_code=200, media_type=None, **kwargs):
-            self.body = content if isinstance(content, bytes) else str(content).encode('utf-8')
-            self.status_code = status_code
-            self.media_type = media_type
-
-    class HTMLResponse(Response):
-        pass
-
-    responses_stub.Response = Response
-    responses_stub.HTMLResponse = HTMLResponse
-    sys.modules['starlette'] = starlette_stub
-    sys.modules['starlette.responses'] = responses_stub
-
-
-def install_pydantic_stub():
-    if 'pydantic' in sys.modules:
-        return
-
-    pydantic_stub = types.ModuleType('pydantic')
-
-    class BaseModel:
-        @classmethod
-        def model_json_schema(cls):
-            return {}
-
-    def Field(*args, **kwargs):
-        return None
-
-    pydantic_stub.BaseModel = BaseModel
-    pydantic_stub.Field = Field
-    sys.modules['pydantic'] = pydantic_stub
-
-
-def purge_modules():
-    for name in ['config', 'core', 'main']:
-        sys.modules.pop(name, None)
-
-
 class SingleRouteBackendTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        install_fastapi_stub()
-        install_pydantic_stub()
-        install_starlette_stub()
-        USER_CONFIG_PATH.write_text(
-            json.dumps(TEST_USER_CONFIG, ensure_ascii=False, indent=2),
-            encoding='utf-8'
-        )
-        purge_modules()
-
-    @classmethod
-    def tearDownClass(cls):
-        if ORIGINAL_USER_CONFIG is None:
-            USER_CONFIG_PATH.unlink(missing_ok=True)
-        else:
-            USER_CONFIG_PATH.write_text(ORIGINAL_USER_CONFIG, encoding='utf-8')
-        purge_modules()
+        # Exercise the real config loader without touching a user's files, even on interruption.
+        import config
+        import product_store
+        import main
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        root = Path(temp.name)
+        for obj, name, path in (
+            (product_store, 'CONFIG_PATH', root / 'product_config.json'),
+            (main, 'JOB_HISTORY_CONTROL_PATH', root / 'history.json'),
+            (main, 'LOG_PATH', root / 'decisions.jsonl'),
+            (main, 'ACTION_LOG_PATH', root / 'actions.jsonl'),
+        ):
+            patch = mock.patch.object(obj, name, path)
+            patch.start()
+            cls.addClassCleanup(patch.stop)
+        with mock.patch.object(config, 'RAW_USER_CONFIG', TEST_USER_CONFIG):
+            loaded = config.load_user_config()
+        fields = {**loaded, **loaded['backend'], **loaded['scoring']}
+        patch = mock.patch.multiple(config.Config, **{k: v for k, v in fields.items() if hasattr(config.Config, k)})
+        patch.start()
+        cls.addClassCleanup(patch.stop)
 
     def test_client_config_no_longer_exposes_profile(self):
         from config import Config
@@ -319,71 +236,27 @@ class SingleRouteBackendTests(unittest.TestCase):
     def test_multi_platform_runner_keeps_test_lock_and_limits_live_greeting(self):
         script = (ROOT / 'multi_platform_test.user.js').read_text(encoding='utf-8')
 
+        # DOM selection, page handoff and click behaviour are exercised in the Node suites.
         for marker in (
-            '清空', '开始', '暂停', '继续', '收起', '展开',
-            '本轮搜索关键词', 'keywordIndex', 'maxJobsPerKeyword',
-            "'/get-job-score'", "'/api/execution/plan'", '发送安全锁', 'GM_openInTab',
-            'platform_dom_diagnostics', 'visibleJobLinkCount', 'detailLength',
-            'platform_structure_diagnostics', 'repeatedStructures', 'resourcePaths',
-            "cards: ['.job-card'", 'fetchInlineZhaopinDetail', 'inline_detail_panel',
-            'clickTarget.click()', 'platform_job_detail_failed', 'observedTitle', 'companyMatched', 'isOutsourcedClient', 'clientCompany', 'detailBodyText', '职位描述|职位详情|岗位职责', '•…⋯', '不使用卡片摘要评分', '先检查任务所有权',
-            "navigationType() === 'reload'", '检测到手动刷新',
-            'canonicalJobUrl', 'dedupeJobCards', "/\\d+\\.html$/i", 'const candidates = best.length ? best : linkCards',
-            "const SCRIPT_VERSION = '2026-10-05.3'", '脚本版本：${SCRIPT_VERSION}',
-            "document.querySelectorAll('.joblist-item')", '前程无忧新版主搜索结果是无链接的 .joblist-item',
-            "if (!clean(value)) return '';",
-            'const keywordMap = new Map()', '已合并 ${mergedCount} 个仅空格或标点不同的重复词',
-            'const recentScriptSearch = state.active', "state.phase === 'collect'", '!recentScriptSearch',
-            "target.searchParams.set('keyword', keyword)", "location.assign(target.toString())", '正在打开下一搜索结果页，页面加载后将自动继续',
-            "new URL('https://we.51job.com/pc/search')", "currentUrl.pathname === '/pc/search'",
-            'capture51JobDetailUrl', 'is51JobDetailUrl', 'is51JobCampusUrl', 'pendingNavigation',
-            '只读 DOM 中已有的地址', '该岗位详情属于校招/应届生子平台',
-            '检测到校招/应届生子平台链接，未打开外部详情页',
-            'validJobTitle', 'platform === \'job51\' ? cardJob.title', 'htmlToText',
-            'const keywordSeenKey', 'seenByKeyword', '每个搜索词单独去重',
-            'findMatching51JobDetailUrl', '岗位名 + 公司',
-            'fetch51JobSearchApi', '/api/job/search-pc', "credentials: 'include'",
-            'job51_search_api_succeeded', 'job51_search_api_failed',
-            '已从前程无忧搜索接口读取岗位 ID 和完整 JD',
-            'execute51JobApplication', 'find51JobApplyButton', 'job51_application_clicking',
-            'job51_application_sent', 'job51_duplicate_attempt_blocked',
-            'campusRedirect', 'job51_campus_redirect_skipped', 'job51_campus_application_sent', 'runCampusApplicationWorker', '检测到应届生/校园网申流程',
-            'run51JobApplicationWorker', 'execute51JobApplicationInDetailTab',
-            'APPLICATION_REQUEST_KEY', 'APPLICATION_RESPONSE_KEY', '详情页投递',
-            '搜索接口只补充完整 JD', 'execute51JobApplication(job, decision, autoMode, card)',
-            'LIVE_ATTEMPT_TTL_MS', 'syncLiveAttemptReset', '/api/job-history/control',
-            '// @noframes', 'if (window.top !== window.self) return;', '当前页面已经是目标搜索词，直接扫描岗位列表',
-            'validSalaryText', 'firstSalary', 'verify51JobSearchPage',
-            '已确认目标搜索结果页与本轮关键词一致', '已停止以避免扫描首页或上一轮推荐岗位',
+            "'/get-job-score'", "'/api/execution/plan'", '发送安全锁',
+            'run51JobApplicationWorker', 'show51JobCampusNotice', 'job51_insufficient_detail',
+            'platform_job_detail_failed', 'verifyZhaopinSearchPage', 'verify51JobSearchPage',
+            'if (window.top !== window.self) return;', 'syncLiveAttemptReset',
+            "config.executionMode === 'test' && plan.allowExecute",
+            "config.executionMode === 'live' && !['zhaopin', 'job51'].includes(platform)",
+            'decision.autoSend === true', '&& plan.allowExecute === true',
+            'job51_duplicate_attempt_blocked', 'zhaopin_duplicate_attempt_blocked',
         ):
-            self.assertIn(marker, script)
-        self.assertIn('bottom:16px;left:16px;width:380px', script)
-        self.assertIn('// @match        https://*.51job.com/*', script)
-        self.assertIn("config.executionMode === 'test' && plan.allowExecute", script)
-        self.assertIn("config.executionMode === 'live' && !['zhaopin', 'job51', 'job51_campus'].includes(platform)", script)
-        self.assertIn("!config.platforms?.[configuredPlatform]?.enabled", script)
-        self.assertIn('&& plan.allowExecute', script)
-        self.assertIn('window.confirm(', script)
-        self.assertIn('单岗位安全限制', script)
-        self.assertIn('zhaopin_greeting_sent', script)
-        self.assertIn('zhaopin_application_sent', script)
-        self.assertIn('rememberLiveAttempt(job, decision, actionLabel)', script)
-        self.assertIn('zhaopin_duplicate_attempt_blocked', script)
-        self.assertIn('立即投递|投递职位|申请职位|立即申请', script)
-        self.assertIn('该操作会投递智联在线简历并建立沟通', script)
-        self.assertIn('没有识别到“立即投递”或沟通按钮', script)
-        self.assertIn('if (autoMode && result.safeSkip)', script)
-        self.assertIn('已安全跳过：', script)
-        self.assertNotIn('sendGreeting(', script)
-        self.assertNotIn('sendResume(', script)
-        self.assertNotIn('applyJob(', script)
+            self.assertIn(marker, script, msg=f'Missing guard {marker}')
+        for forbidden in ('runCampusApplicationWorker', 'sendGreeting(', 'sendResume(', 'applyJob('):
+            self.assertNotIn(forbidden, script)
 
     def test_platform_console_has_a_real_enable_control(self):
         app_script = (ROOT / 'static' / 'app.js').read_text(encoding='utf-8')
 
         self.assertIn("checkbox.type = 'checkbox'", app_script)
-        self.assertIn("platforms:{[p.id]:{enabled}}", app_script)
-        self.assertIn("controlText.textContent = enabled", app_script)
+        self.assertIn("state.switches.set(p.id, checkbox)", app_script)
+        self.assertIn("enabled: el.checked", app_script)
 
     def test_company_blacklist_runs_before_scoring_and_greeting(self):
         script = (ROOT / 'web_script.js').read_text(encoding='utf-8')
@@ -399,7 +272,6 @@ class SingleRouteBackendTests(unittest.TestCase):
         self.assertLess(script.index(blocked_action), script.index(score_call))
 
     def test_get_job_score_returns_single_route_shape(self):
-        install_fastapi_stub()
         import main
 
         job = '# 职位名称\nAI产品工程师\n\n# 薪资范围\n20-30K\n\n# 职位描述\n负责 Claude Code、Codex、智能体、工作流与代码生成调试部署'
@@ -436,7 +308,7 @@ class SingleRouteBackendTests(unittest.TestCase):
 
                 response = asyncio.run(main.get_job_report())
                 page = response.body.decode('utf-8')
-        for column in ['时间', '公司', '岗位', '分数', '打招呼状态', '薪资', '结果']:
+        for column in ['时间', '公司', '岗位', '分数', '投递或沟通状态', '薪资', '结果']:
             self.assertIn(f'<th>{column}</th>', page)
         self.assertIn('table-layout:fixed', page)
         self.assertIn('overflow-x:hidden', page)
@@ -491,6 +363,8 @@ class SingleRouteBackendTests(unittest.TestCase):
             control_path = Path(temp_dir) / 'job_history_control.json'
             log_path.write_text(json.dumps(decision, ensure_ascii=False) + '\n', encoding='utf-8')
             with mock.patch.object(main, 'LOG_PATH', log_path), mock.patch.object(main, 'ACTION_LOG_PATH', action_path), mock.patch.object(main, 'JOB_HISTORY_CONTROL_PATH', control_path):
+                self.assertEqual(main.build_job_history_rows(), [])
+                action_path.write_text(json.dumps({**decision, 'action': 'greet_api_succeeded'}) + '\n', encoding='utf-8')
                 before = main.build_job_history_rows()
                 response = asyncio.run(main.get_job_history())
                 report_response = asyncio.run(main.get_job_report())
@@ -516,7 +390,6 @@ class SingleRouteBackendTests(unittest.TestCase):
         self.assertIn('\\u2029', line)
 
     def test_company_blocked_action_appears_in_report_without_scoring(self):
-        install_fastapi_stub()
         import main
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -615,7 +488,7 @@ class SingleRouteBackendTests(unittest.TestCase):
         page = response.body.decode('utf-8')
         platforms = asyncio.run(main.api_platforms())
 
-        self.assertIn('智能求职 Agent', page)
+        self.assertIn('本地规则', page)
         self.assertNotIn('05 · 测试与执行', page)
         self.assertNotIn('id="executionMode"', page)
         self.assertIn('href="/job-report"', page)
@@ -623,7 +496,7 @@ class SingleRouteBackendTests(unittest.TestCase):
         self.assertEqual([item['id'] for item in platforms], ['boss', 'zhaopin', 'job51'])
         self.assertTrue(platforms[0]['implemented'])
         self.assertTrue(platforms[1]['implemented'])
-        self.assertTrue(platforms[1]['manualConfirmationRequired'])
+        self.assertFalse(platforms[1]['manualConfirmationRequired'])
         self.assertFalse(platforms[0]['capabilities']['initialAttachment'])
         self.assertTrue(platforms[1]['capabilities']['initialAttachment'])
         self.assertTrue(platforms[1]['capabilities']['platformResume'])
@@ -653,7 +526,7 @@ class SingleRouteBackendTests(unittest.TestCase):
                 product_store.save_product_config({'executionMode': 'test'})
                 plan = asyncio.run(main.api_execution_plan({
                     'platform': 'boss',
-                    'job': {'platform': 'boss', 'company': '测试科技有限公司'},
+                    'job': {'platform': 'boss', 'company': '测试科技有限公司', 'title': 'VLA算法实习生', 'detail': '算法开发与调试'},
                     'decision': {'score': 100},
                 }))
 
@@ -680,7 +553,7 @@ class SingleRouteBackendTests(unittest.TestCase):
                 })
                 plan = asyncio.run(main.api_execution_plan({
                     'platform': 'job51',
-                    'job': {'platform': 'job51', 'company': '测试科技有限公司'},
+                    'job': {'platform': 'job51', 'company': '测试科技有限公司', 'title': 'VLA算法实习生', 'detail': '算法开发与调试'},
                     'decision': {'score': 100},
                 }))
 
@@ -739,7 +612,7 @@ class SingleRouteBackendTests(unittest.TestCase):
                 })
                 plan = asyncio.run(main.api_execution_plan({
                     'platform': 'zhaopin',
-                    'job': {'platform': 'zhaopin', 'company': '测试科技', 'title': '大客户销售'},
+                    'job': {'platform': 'zhaopin', 'company': '测试科技', 'title': '大客户销售', 'detail': '企业销售与客户维护'},
                     'decision': {'score': 100},
                 }))
 
@@ -1078,7 +951,7 @@ class SingleRouteBackendTests(unittest.TestCase):
             self.assertTrue(result['companyMissing'])
             self.assertIn('未识别公司名称', result['reason'])
 
-    def test_agent_strategy_can_be_edited_before_confirmation(self):
+    def test_local_strategy_can_be_edited_before_confirmation(self):
         import main
         import product_store
 
@@ -1206,13 +1079,13 @@ class SingleRouteBackendTests(unittest.TestCase):
         page = (ROOT / 'static' / 'index.html').read_text(encoding='utf-8')
         script = (ROOT / 'static' / 'app.js').read_text(encoding='utf-8')
 
-        for marker in ('localResumeSelect', 'buildLocalStrategyButton', 'localDirectionSelect', 'rebuildLocalStrategyButton', 'manualTitlePositive', 'manualDetailPositive', 'manualTitlePenalty', 'manualDetailNegative'):
+        for marker in ('buildLocalStrategyButton', 'localDirectionSelect', 'rebuildLocalStrategyButton', 'manualTitlePositive', 'manualDetailPositive', 'manualTitlePenalty', 'manualDetailNegative'):
             self.assertIn(f'id="{marker}"', page)
             self.assertIn(marker, script)
         self.assertIn("'/api/local/analyze-resume'", script)
         self.assertIn("'/api/local/build-strategy'", script)
-        self.assertLess(page.index('id="resumeFile"'), page.index('id="agentToggle"'))
-        self.assertLess(page.index('id="agentToggle"'), page.index('id="manualForm"'))
+        self.assertLess(page.index('id="resumeFile"'), page.index('id="manualForm"'))
+        self.assertNotIn('id="agentToggle"', page)
         self.assertLess(page.index('id="manualForm"'), page.index('id="platformList"'))
         self.assertNotIn('id="executionMode"', page)
 

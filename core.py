@@ -62,29 +62,23 @@ def getCharacter(resume: str):
 
 def __extract_job_fields(job: str) -> tuple[str, str]:
     """从脚本上传的文本中提取岗位名称和职位描述。"""
-    sections = [section.strip() for section in re.split(r'\n\s*\n', job) if section.strip()]
-    title = ''
-    detail = job.strip()
-    if sections:
-        title_lines = sections[0].splitlines()
-        if len(title_lines) > 1:
-            title = '\n'.join(title_lines[1:]).strip()
-    if len(sections) >= 3:
-        detail_lines = sections[2].splitlines()
-        if len(detail_lines) > 1:
-            detail = '\n'.join(detail_lines[1:]).strip()
-    return title, detail
+    title = re.search(r'(?m)^# 职位名称[ \t]*\r?\n([^\r\n]*)', job)
+    description = re.search(r'(?m)^# 职位描述[ \t]*\r?\n', job)
+    # 保留正文中所有段落，后面的任职要求同样参与评分和排除。
+    return (title.group(1).strip() if title else '',
+            job[description.end():].strip() if description else job.strip())
 
 
 def __normalize_text(text: str) -> str:
-    return text.lower()
+    # 中文职位名中的可选空格不影响匹配，英文单词之间的边界仍然保留。
+    return re.sub(r'(?<=[\u4e00-\u9fff])\s+|\s+(?=[\u4e00-\u9fff])', '', text.lower())
 
 
 def __find_matches(text: str, keyword_scores: dict[str, int]) -> list[tuple[str, int]]:
     normalized = __normalize_text(text)
     matches = []
     for keyword, score in keyword_scores.items():
-        needle = keyword.lower()
+        needle = __normalize_text(keyword)
         if re.fullmatch(r'(?:π|pi)0', needle):
             matched = bool(re.search(rf'(?<![a-z0-9]){re.escape(needle)}(?![.\d])', normalized))
         else:
@@ -99,7 +93,7 @@ def __find_terms(text: str, keywords: list[str]) -> list[str]:
     normalized = __normalize_text(text)
     matches = []
     for keyword in keywords:
-        normalized_keyword = keyword.lower()
+        normalized_keyword = __normalize_text(keyword)
         # 对 ACT、VLA、SAC 等纯英文/数字缩写使用词边界，避免 ACT
         # 错误命中 Actor-Critic 或 Action。
         if re.fullmatch(r'(?:π|pi)0', normalized_keyword):

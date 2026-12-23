@@ -327,7 +327,7 @@ def generate_local_strategy(
         "excludedKeywords": excluded,
         "companyBlockKeywords": [],
         "threshold": 80,
-        "jobsPerKeyword": 20,
+        "jobsPerKeyword": 3,
         "deliveryMode": "screen_only",
         "targetRoles": target_roles,
         "preferredSkills": matched_skills,

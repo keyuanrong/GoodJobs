@@ -7,7 +7,7 @@ DEFAULT_USER_CONFIG = {
     'resume_name': 'resume.md',
     'think_model': 'qwen3:0.6b',
     'chat_model': 'qwen3:0.6b',
-    'introduce': '您好，我是一名对 AI 应用开发、自动化流程和工程落地感兴趣的求职者，想进一步了解这个岗位。',
+    'introduce': '您好，我对这个岗位很感兴趣，希望能进一步了解工作内容和任职要求。',
     'character': '简洁 直接 礼貌',
     'tags': ['运维开发', 'SRE', 'DevOps', '运维工程师', '平台工程师', 'AI应用', 'AI应用工程师', 'AI开发', 'AI产品经理'],
     'backend': {
