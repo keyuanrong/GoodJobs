@@ -1,0 +1,67 @@
+* { box-sizing: border-box }
+body {
+  --ink: #103c2d;
+  color: var(--ink);
+  background: #fbfcf7;
+  margin: auto;
+  width: min(100% - 64px, 1000px);
+  font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+h1, h2, p { margin: 0 }
+a { color: inherit; text-decoration: none }
+a:focus-visible, button:focus-visible { outline: 3px solid #5da260; outline-offset: 4px }
+header, .download, .buttons, .buttons a, .brand, nav { display: flex; align-items: center }
+header, .download { justify-content: space-between; gap: 20px }
+header { height: 78px }
+.brand { gap: 9px; font: 750 23px/1.1 Arial,sans-serif; letter-spacing: -.7px }
+nav { gap: 28px; font-size: 14px; font-weight: 550 }
+nav a:hover { text-decoration: underline; text-underline-offset: 5px }
+.cover { display: block; border-radius: 24px; overflow: hidden; background: #003d2a; box-shadow: 0 10px 32px #163d2412 }
+.cover img { display: block; width: 100%; height: auto }
+.download { padding: 32px 0 }
+h1 { font-size: clamp(22px, 2.3vw, 28px); letter-spacing: -.04em }
+p, footer { color: #52655c }
+.download p { margin-top: 4px; font-size: 15px }
+.buttons { gap: 12px }
+.buttons a { background: #074e38; color: #fff; gap: 13px; padding: 13px 20px; border-radius: 14px; line-height: 1.5; font-size: 16px; font-weight: 600 }
+.buttons a:hover { background: #136b4f }
+.buttons svg { width: 22px; color: #d3ff93; flex-shrink: 0 }
+small { display: block; font-size: 12px; font-weight: 400; color: #d6eae2 }
+ol { display: grid; grid-template-columns: repeat(3, 1fr); gap: 45px; margin: 0; padding: 28px 0; list-style: none; border-block: 1px solid #dce4d9 }
+li { counter-increment: step }
+h2 { display: flex; align-items: center; gap: 10px; font-size: 18px; margin-bottom: 10px }
+h2::before { content: counter(step,decimal-leading-zero); color: #126149; font: 700 13px/26px Arial,sans-serif; background: #dcf5b9; border-radius: 20px; padding: 0 10px }
+li p { font-size: 15px; line-height: 1.8 }
+footer { padding: 20px 0 28px; font-size: 13px }
+dialog { background: #012a20; padding: 0; border: 0; border-radius: 16px; overflow: visible; width: min(94vw, 49vh, 49dvh); max-height: none }
+dialog::backdrop { background: #04140edb; backdrop-filter: blur(8px) }
+video { display: block; width: 100%; aspect-ratio: 9/16; border-radius: inherit }
+button { position: absolute; right: -48px; top: 0; padding: 0; background: #fff; border: none; border-radius: 50%; color: var(--ink); font: 26px/36px Arial; width: 36px; cursor: pointer }
+@media (prefers-reduced-motion:no-preference) {
+  .cover img { transition: transform .4s ease }
+  .cover:hover img { transform: scale(1.012) }
+}
+@media(max-width:840px) {
+  body { width: min(100% - 40px, 680px) }
+  header { height: 68px }
+  .download { display: block; padding: 24px 0 }
+  .buttons { margin-top: 18px }
+  .buttons a { flex: 1; justify-content: center }
+  ol { grid-template-columns: 1fr; gap: 18px; padding: 22px 0 }
+  h2 { margin-bottom: 4px; font-size: 17px }
+  li p { font-size: 14px }
+}
+@media(max-width:550px) {
+  body { width: calc(100% - 32px) }
+  .cover { border-radius: 14px }
+  nav { font-size: 13px; gap: 14px }
+  .brand { font-size: 20px; gap: 6px }
+  .brand img { height: 28px; width: 28px }
+  h1 { font-size: 21px }
+  .download p { font-size: 14px }
+  .buttons { gap: 8px }
+  .buttons a { padding: 12px 3px; gap: 7px; font-size: clamp(12px,3.55vw,15px); border-radius: 11px }
+  .buttons svg { width: 16px }
+  small { font-size: 11px }
+  button { right: 0; top: -42px }
+}

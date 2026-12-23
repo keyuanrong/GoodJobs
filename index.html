@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GoodJobs · 从简历到合适的岗位</title>
+  <meta name="description" content="在本机分析简历，筛选 BOSS 直聘、智联招聘和前程无忧的岗位。观看 94 秒操作演示，下载 Windows 或 Mac 版 GoodJobs。">
+  <meta property="og:title" content="GoodJobs · 从简历到合适的岗位">
+  <meta property="og:image" content="https://keyuanrong.github.io/resume-agent/cover.png">
+  <meta name="theme-color" content="#fbfcf7">
+  <link rel="icon" href="icon.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <div class="brand"><img src="icon.png" alt="" width="33" height="33">GoodJobs</div>
+    <nav>
+      <a href="https://github.com/keyuanrong/resume-agent/blob/main/docs/GUIDE.md">使用帮助</a>
+      <a href="https://github.com/keyuanrong/resume-agent">GitHub <span aria-hidden="true">↗</span></a>
+    </nav>
+  </header>
+  <main>
+    <a class="cover" href="GoodJobs.mp4" aria-haspopup="dialog" aria-label="播放 GoodJobs 操作演示，时长 1 分 34 秒">
+      <img src="cover.png" alt="GoodJobs · 从简历到合适的岗位。观看演示，时长 1 分 34 秒。" fetchpriority="high" width="1923" height="818">
+    </a>
+    <section class="download">
+      <div>
+        <h1>一份简历，筛选三个平台的岗位</h1>
+        <p>支持 BOSS 直聘、智联招聘和前程无忧</p>
+      </div>
+      <div class="buttons">
+        <a href="https://github.com/keyuanrong/resume-agent/releases/latest/download/GoodJobs-Windows-x64.zip">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><path d="M1 1h10v10H1zM13 1h10v10H13zM1 13h10v10H1zM13 13h10v10H13z"/></svg>
+          <span>下载 Windows 版<small>Windows x64</small></span>
+        </a>
+        <a href="https://github.com/keyuanrong/resume-agent/releases/latest/download/GoodJobs-macOS-arm64.zip">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="2.8" y="4.5" width="18.4" height="13.8" rx="2"/><path d="M0 21h24"/></svg>
+          <span>下载 Mac 版<small>Apple 芯片 · M 系列</small></span>
+        </a>
+      </div>
+    </section>
+    <ol aria-label="开始使用">
+      <li><h2>解压并打开</h2><p>完整解压，双击文件夹里的 GoodJobs。无需另装 Python 或浏览器插件。</p></li>
+      <li><h2>选择岗位</h2><p>导入简历，在本机分析，或直接输入岗位。设置匹配分、屏蔽公司，保存条件。</p></li>
+      <li><h2>开始筛选</h2><p>登录招聘平台，点「开始」。到「处理记录」查看匹配结果和七天去重记录。</p></li>
+    </ol>
+    <footer>默认只筛选。开启自动发送后，BOSS 直聘只打招呼，智联招聘和前程无忧会使用平台简历投递。</footer>
+  </main>
+  <dialog aria-label="GoodJobs 操作演示">
+    <video controls playsinline preload="none" src="GoodJobs.mp4"></video>
+    <form method="dialog"><button aria-label="关闭演示">×</button></form>
+  </dialog>
+  <script>
+    const modal = document.querySelector('dialog');
+    const movie = modal.querySelector('video');
+    document.querySelector('.cover').addEventListener('click', event => {
+      if (!modal.showModal || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      modal.showModal();
+      movie.play().catch(() => movie.focus());
+    });
+    modal.addEventListener('click', event => { if (event.target === modal) modal.close(); });
+    modal.addEventListener('close', () => movie.pause());
+  </script>
+</body>
+</html>
