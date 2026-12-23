@@ -4,7 +4,7 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const source = fs.readFileSync(path.join(__dirname, 'web_script.js'), 'utf8');
+const source = fs.readFileSync(path.join(__dirname, '../web_script.js'), 'utf8');
 
 function extractDetailInfo(nodes, recruiterText = '赵倩', recruiterAttrText = '') {
   const recruiter = {
@@ -58,7 +58,7 @@ test('company-specific source wins even when recruiter appears earlier', async (
 });
 
 test('list card ignores recruiter name and accepts only company source', async () => {
-  const {extractBossCardCompany} = require('./web_script.js');
+  const {extractBossCardCompany} = require('../web_script.js');
   const card = {
     querySelectorAll(selector) {
       const choices = selector.split(',').map(item => item.trim());
@@ -92,7 +92,7 @@ test('company and role line identifies an in-house company without using the rec
 
 test('headhunter organization is kept separate from the hiring company', async () => {
   const info = await extractDetailInfo([], '卢智泓\n聚猎 · 猎头顾问', '聚猎 · 猎头顾问');
-  const {withCardCompany} = require('./web_script.js');
+  const {withCardCompany} = require('../web_script.js');
   const resolved = withCardCompany(info, '用人单位');
   assert.equal(resolved.recruiterCompany, '聚猎');
   assert.equal(resolved.company, '用人单位');

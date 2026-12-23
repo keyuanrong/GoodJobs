@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const source = fs.readFileSync(require.resolve('./multi_platform_test.user.js'), 'utf8');
+const source = fs.readFileSync(require.resolve('../multi_platform_test.user.js'), 'utf8');
 const search = 'https://we.51job.com/pc/search?keyword=测试';
 const jobUrl = 'https://jobs.51job.com/shanghai/101.html';
 const description = '岗位职责：编写并维护业务系统，梳理上线流程，配合团队处理重点问题。任职要求：熟悉软件开发测试流程。';
@@ -350,7 +350,7 @@ test('51job reads the current job row without Vue; mismatched metadata never ide
 });
 
 test('51job verifies job fields when matching search results by numeric ID', () => {
-  const {match51Job} = require('./multi_platform_test.user.js');
+  const {match51Job} = require('../multi_platform_test.user.js');
   const job = {externalId:'101', title:'测试工程师', company:'示例公司', salary:'2-4万'};
   assert.equal(match51Job(job, [{...job, externalId:'102'}, job]), job);
   for (const conflict of [{company:'其他公司'}, {title:'其他岗位'}, {salary:'3-6万'}]) {

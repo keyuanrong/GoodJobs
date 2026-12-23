@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const source = fs.readFileSync(require.resolve('./unified_platform.user.js'), 'utf8');
+const source = fs.readFileSync(require.resolve('../unified_platform.user.js'), 'utf8');
 const version = source.match(/^\/\/ @version\s+(\S+)/m)[1];
 const consoleUrl = 'http://127.0.0.1:8000/';
 

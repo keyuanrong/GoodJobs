@@ -3,7 +3,7 @@ const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
-const source = fs.readFileSync(require.resolve('./multi_platform_test.user.js'), 'utf8');
+const source = fs.readFileSync(require.resolve('../multi_platform_test.user.js'), 'utf8');
 const setup = source.slice(0, source.lastIndexOf('    (async () => {'));
 const urlA = 'https://www.zhaopin.com/jobdetail/CC100J101.htm';
 const urlB = 'https://www.zhaopin.com/jobdetail/CC100J102.htm';

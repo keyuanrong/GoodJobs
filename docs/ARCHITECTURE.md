@@ -11,7 +11,7 @@
 
 ## 一体化桌面版
 
-- `build_macos.py` 通过 PyInstaller 打包本地服务，`build_windows.py` 随包提供嵌入式 Python 和依赖。二者共用 `build_electron.py` 校验 Electron 归档，并将统一脚本写入构建目录中的 `preload.cjs`。应用内无需安装油猴。构建命令见[开发打包](../readme.md#开发打包)。
+- `build_macos.py` 通过 PyInstaller 打包本地服务，`build_windows.py` 随包提供嵌入式 Python 和依赖。二者共用 `build_electron.py` 校验 Electron 归档，并将统一脚本写入构建目录中的 `preload.cjs`。应用内无需安装油猴。构建命令见[开发打包](DEVELOPMENT.md#开发打包)。
 - `shell/main.cjs` 作为 Electron 主进程启动 `desktop.py` 子进程。服务绑定 `127.0.0.1` 的系统分配端口，通过标准输出管道返回地址和本次启动的随机凭证。服务校验 `Host` 与 `X-GoodJobs-Session`。控制台使用独立的内存分区，主进程只为其同源请求附加凭证。`GET /api/app-info` 返回 `embedded: true` 时，控制台跳过脚本安装和检测，显示三步引导。
 - `shell/sites.cjs` 限定各平台窗口的导航范围。招聘窗口使用独立的持久分区 `persist:boss`、`persist:zhaopin`、`persist:job51`，与日常浏览器分开登录。`app_paths.py` 分离程序资源和个人数据。桌面服务在导入业务模块前切换至用户的 GoodJobs 目录，内置浏览器数据保存在其 `Browser/` 子目录。
 - `shell/preload.cjs` 在受支持的顶层页面中以沙箱和上下文隔离方式运行适配器，为其提供所需的 `GM_*` 接口。`shell/bridge.cjs` 核验发起请求的主框架、站点、方法、路径与平台。主进程只转发读取策略、读取去重控制、岗位评分、执行计划和动作日志请求。招聘页面无法通过该接口修改策略或读取简历。

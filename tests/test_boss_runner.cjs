@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const source = fs.readFileSync(require.resolve('./web_script.js'), 'utf8');
+const source = fs.readFileSync(require.resolve('../web_script.js'), 'utf8');
 const origin = 'https://www.zhipin.com';
 const href = origin + '/job_detail/first.html';
 const config = {

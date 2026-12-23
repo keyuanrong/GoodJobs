@@ -4,8 +4,8 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const html = fs.readFileSync(path.join(__dirname, 'static/index.html'), 'utf8');
-const script = fs.readFileSync(path.join(__dirname, 'static/app.js'), 'utf8');
+const html = fs.readFileSync(path.join(__dirname, '../static/index.html'), 'utf8');
+const script = fs.readFileSync(path.join(__dirname, '../static/app.js'), 'utf8');
 
 async function page({fresh = false, desktop = false, embedded, installed, preferences = new Map(), appInfoError = false} = {}) {
   class Element {

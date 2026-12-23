@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 
 test('Boss tracks each search word separately and stops after all quotas', () => {
-  const {createKeywordBudget} = require('./web_script.js');
+  const {createKeywordBudget} = require('../web_script.js');
   const budget = createKeywordBudget(2);
   budget.record('VLA');
   budget.record('VLA');
@@ -17,7 +17,7 @@ test('Boss tracks each search word separately and stops after all quotas', () =>
 });
 
 test('other platform persists separate counts when the page reloads', () => {
-  const {keywordRemaining, recordKeywordView} = require('./multi_platform_test.user.js');
+  const {keywordRemaining, recordKeywordView} = require('../multi_platform_test.user.js');
   const initial = {keywordIndex: 0, totalProcessed: 0, keywordProcessed: {}};
   const afterVla = recordKeywordView(initial);
   const restored = {...afterVla, keywordIndex: 1};
@@ -28,7 +28,7 @@ test('other platform persists separate counts when the page reloads', () => {
 });
 
 test('51job joins reordered results using only the exact job ID', () => {
-  const {match51Job, hasFull51JobDetail} = require('./multi_platform_test.user.js');
+  const {match51Job, hasFull51JobDetail} = require('../multi_platform_test.user.js');
   const jobs = [
     {externalId: '21', title: 'VLA 工程师', company: '甲科技有限公司', salary: '2-4万'},
     {externalId: '22', title: 'VLA工程师', company: '乙科技有限公司'},
@@ -46,7 +46,7 @@ test('51job joins reordered results using only the exact job ID', () => {
 });
 
 function load51JobRunner(location, window, names, installMocks = () => {}) {
-  const source = fs.readFileSync(require.resolve('./multi_platform_test.user.js'), 'utf8');
+  const source = fs.readFileSync(require.resolve('../multi_platform_test.user.js'), 'utf8');
   const store = new Map();
   const context = {
     window, location: new URL(location), URL, setTimeout, clearTimeout, Element: class {},

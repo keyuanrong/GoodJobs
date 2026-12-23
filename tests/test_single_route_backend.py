@@ -8,7 +8,7 @@ from unittest import mock
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 TEST_USER_CONFIG = {
     'resume_name': 'resume.md',
     'think_model': 'qwen3:0.6b',

@@ -3,10 +3,10 @@ const {EventEmitter} = require('node:events');
 const fs = require('node:fs');
 const test = require('node:test');
 const vm = require('node:vm');
-const {installBridge} = require('./shell/bridge.cjs');
+const {installBridge} = require('../shell/bridge.cjs');
 
-const template = fs.readFileSync(require.resolve('./shell/preload.cjs'), 'utf8');
-const userscript = fs.readFileSync(require.resolve('./unified_platform.user.js'), 'utf8');
+const template = fs.readFileSync(require.resolve('../shell/preload.cjs'), 'utf8');
+const userscript = fs.readFileSync(require.resolve('../unified_platform.user.js'), 'utf8');
 const url = 'https://we.51job.com/pc/search?keyword=robot';
 const detail = 'https://jobs.51job.com/shanghai/101.html';
 const zhaopin = 'https://www.zhaopin.com/jobs?kw=robot';
@@ -98,7 +98,7 @@ test('BOSS 内置详情只有本次窗口可以回答，岗位地址和平台必
 });
 
 test('内置窗口允许站内登录和应届生跳转，控制台只开放本机报告页', () => {
-  const {platformOf, consolePage} = require('./shell/sites.cjs');
+  const {platformOf, consolePage} = require('../shell/sites.cjs');
   assert.equal(platformOf('https://login.zhaopin.com/'),'zhaopin');
   assert.equal(platformOf('https://www.yingjiesheng.com/'),'job51');
   assert.equal(platformOf('https://jobs.51job.com/'),'job51');
@@ -198,7 +198,7 @@ test('前程无忧从主页面仅读取所选行的必要 Vue 字段，无明确
   env.document.documentElement = isolatedRoot;
   assert.deepEqual(JSON.parse(JSON.stringify(api.readEmbeddedJob51Props(card))),
     {jobInfo:{jobId:101,jobName:'测试工程师',companyName:'示例公司'}});
-  const source = fs.readFileSync(require.resolve('./multi_platform_test.user.js'), 'utf8');
+  const source = fs.readFileSync(require.resolve('../multi_platform_test.user.js'), 'utf8');
   const world = {URL, Element:class {}, location:env.location, window:env.window, document:env.document,
     readEmbeddedJob51Props:api.readEmbeddedJob51Props};
   vm.runInNewContext(source.slice(0,source.lastIndexOf('    (async () => {')) +
